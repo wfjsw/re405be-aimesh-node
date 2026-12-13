@@ -78,6 +78,22 @@ returned `FAIL`. Native `roamast` requires the 11v capability for the BTM path
 (`sub_19D878`); without it, restoring EID2 does not by itself guarantee a BTM.
 This is separate from the group-key problem affecting `12:10:3C:07:A5:74`.
 
+## Live EID2 parsing and the -99 candidate
+
+`RSP_STAMON` encrypts `strlen(json) + 1`, so the plaintext is NUL-terminated.
+`parse_nbreid` trims trailing NUL bytes before `serde_json::from_str`. A loopback
+body without the NUL did not expose this; live EID2 was rejected as `not an EID
+2 NBREID request` until the parser was fixed.
+
+After that fix, EID3 is emitted. For `12:10:3C:07:A5:74`, the live EID2 had
+`RSSI=-99` and `AP_RSSI_CRITERIA=-99`; the reply had `STA_RSSI=-97` and
+`AP_RSSI=-99`, giving `delta=-2`, below the 10 dB roam margin. `roamast` uses
+its own `sta_monitor` result, not the RE-reported RSSI, as the candidate
+measurement. A failed/zero monitor result makes the loop finish with `-99`, so
+there is no valid candidate and no BTM. This is separate from the EID2 parser
+and from the client's 11v support. `EE:81:41:AC:07:16` was not present in either
+RE `all_sta` listing at the final check.
+
 ## 节点侧
 
 - conf 固定 `bss_transition=1` / `rrm_neighbor_report=1` / `rrm_beacon_report=1`。

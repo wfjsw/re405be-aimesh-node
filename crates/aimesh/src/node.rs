@@ -2768,7 +2768,7 @@ fn json_int(v: &serde_json::Value, key: &str) -> Option<i32> {
 /// here too: a missing/non-MAC `STA` or `AP_TARGET_MAC`, a missing `RSSI`, or an
 /// `EID` that is not 2 (sub_18E79C 0x18ea18…0x18ea68).
 fn parse_nbreid(text: &str) -> Option<NbreidReq> {
-    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let v: serde_json::Value = serde_json::from_str(text.trim_end_matches('\0')).ok()?;
     let r = v.get("RAST")?;
     let eid = r.get("EID")?;
     let eid = eid
@@ -4569,7 +4569,7 @@ pub fn run_udp(cfg: Config, _lldp: Arc<Lldp>, keys: Arc<Mutex<Keys>>) {
                         }
                         Err(e) => warn!("nbreid reply not utf8: {}", e),
                     },
-                    Err(why) => info!("nbreid {}: {}", src, why),
+                    Err(why) => info!("nbreid {}: {} body={}", src, why, text),
                 }
             } else if t == REQ_STAFILTER {
                 info!("stafilter {}", String::from_utf8_lossy(&plain));
@@ -5662,6 +5662,23 @@ mod tests {
         assert!(parse_nbreid(&NBREID.replace("7a:29:48:94:40:14", "nope")).is_none());
         assert!(parse_nbreid("{}").is_none());
         assert!(parse_nbreid("not json").is_none());
+    }
+
+    #[test]
+    fn nbreid_accepts_master_nul_terminated_json() {
+        let text = NBREID.replace("-71", "\"-99\"") + "\0";
+        let r = parse_nbreid(&text).expect("master NUL-terminated JSON");
+        assert_eq!(r.ap_rssi, -99);
+        let live = concat!(
+            "{ \"RAST\": { \"EID\": \"2\", \"STA\": \"12:10:3c:07:a5:74\",",
+            " \"RSSI\": \"-99\", \"PIP\": \"192.168.50.119\",",
+            " \"AP\": \"60:CF:84:45:83:E0\", \"BAND\": \"2\",",
+            " \"AP_RSSI_CRITERIA\": \"-99\",",
+            " \"AP_TARGET_MAC\": \"60:CF:84:45:83:E0\" } }\0"
+        );
+        let r = parse_nbreid(live).expect("live EID2");
+        assert_eq!(r.sta, "12:10:3c:07:a5:74");
+        assert_eq!(r.ap_rssi, -99);
     }
 
     #[test]
