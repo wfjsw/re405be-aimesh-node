@@ -51,6 +51,33 @@ native 不是由 RE 自己看到邻居就直接踢客户端，而是 master 的 
 - hostapd 事件监听的 stdin 必须保持打开；启动脚本给 EOF 时 hostapd_cli 会退出，
   之后看似发出了测量，实际没有任何事件收回来。
 
+## Group-key renewal and a silent NBREID outage
+
+The rolling group key is separate from the per-session JOIN key:
+
+- Initial `REQ_GKEY`(20) → `RSP_GKEY`(21), followed by `ACK_GKEY`(22).
+- Renewal `REQ_GREKEY`(23) → `RSP_GREKEY`(24).
+- `run_stamon` renews every 300 seconds, before the master's 3600-second expiry
+  and its rekey window. The request is encrypted with the current session key;
+  the returned group key is used for subsequent STAMON and NBREID frames.
+- `cfg_server::cm_rastPacketProcess` calls `cm_checkGroupKeyExpire` before
+  dispatching EID2. An expired key therefore drops EID2 before the UDP packet
+  reaches the RE, although STAMON can still be decrypted and `roamast` still
+  sets `nac_bssid`.
+
+Observed on the lab master: both key timestamps were 946230 and 949830 while
+uptime was 1150880, with `cfg_gket=3600`; both keys were over 200000 seconds old.
+A directional RE capture saw only RE→master type 1 and no master→RE type 2.
+`trygkey` proved `REQ_GREKEY`/`RSP_GREKEY` works, but if the rekey window was
+missed, the response can select an old alternate key without refreshing its
+expiry timestamp. Periodic renewal prevents that state; an already expired
+master may need a `cfg_server` restart to reinitialize its key state.
+
+For `EE:81:41:AC:07:16`, `ext_capab=0000000000000000` and manual `bss_tm_req`
+returned `FAIL`. Native `roamast` requires the 11v capability for the BTM path
+(`sub_19D878`); without it, restoring EID2 does not by itself guarantee a BTM.
+This is separate from the group-key problem affecting `12:10:3C:07:A5:74`.
+
 ## 节点侧
 
 - conf 固定 `bss_transition=1` / `rrm_neighbor_report=1` / `rrm_beacon_report=1`。

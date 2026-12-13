@@ -553,6 +553,14 @@ fn main() {
         }
         return;
     }
+    if let Some(pos) = argv.iter().position(|a| a == "trygkey") {
+        let master = argv.get(pos + 1).cloned().unwrap_or_default();
+        match node::try_grekey(&master) {
+            Ok(n) => log::info!("trygkey stored ({} bytes)", n),
+            Err(e) => log::warn!("trygkey failed: {}", e),
+        }
+        return;
+    }
     if let Some(pos) = argv.iter().position(|a| a == "tryrpt") {
         let master = argv.get(pos + 1).cloned().unwrap_or_default();
         let body = argv.get(pos + 2).cloned().unwrap_or_default();

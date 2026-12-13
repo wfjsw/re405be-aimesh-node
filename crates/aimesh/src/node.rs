@@ -12,7 +12,7 @@ use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct Config {
@@ -1647,15 +1647,33 @@ fn fetch_group_key(
     alt: &[u8; 32],
     keys: &Arc<Mutex<Keys>>,
 ) -> Result<usize, String> {
-    let addr: SocketAddr = format!("{}:7788", cfg.master)
+    fetch_group_key_kind(&cfg.master, sk, alt, keys, false)
+}
+
+/// Fetch or renew the rolling group key. `REQ_GREKEY` is the master's rekey
+/// path (`cm_processREQ_GREKEY`, response type 24); the initial `RSP_GKEY` is
+/// acknowledged with `ACK_GKEY`, as the stock cfg_client does.
+fn fetch_group_key_kind(
+    master: &str,
+    sk: &[u8; 32],
+    alt: &[u8; 32],
+    keys: &Arc<Mutex<Keys>>,
+    rekey: bool,
+) -> Result<usize, String> {
+    let addr: SocketAddr = format!("{}:7788", master)
         .parse()
         .map_err(|e| format!("{}", e))?;
     let mut c = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("connect: {}", e))?;
-    send_frame(&mut c, REQ_GKEY, &[]).map_err(|e| e.to_string())?;
+    let (request, response) = if rekey {
+        (REQ_GREKEY, RSP_GREKEY)
+    } else {
+        (REQ_GKEY, RSP_GKEY)
+    };
+    send_frame(&mut c, request, &[]).map_err(|e| e.to_string())?;
     let _ = c.set_read_timeout(Some(Duration::from_secs(3)));
     let r = read_frame_to(&mut c).map_err(|e| format!("read: {}", e))?;
-    if r.typ != RSP_GKEY {
+    if r.typ != response {
         return Err(format!("reply type {} len {}", r.typ, r.payload.len()));
     }
     let plain = aes_decrypt(sk, &r.payload)
@@ -1664,7 +1682,7 @@ fn fetch_group_key(
     let text = String::from_utf8_lossy(&plain)
         .trim_end_matches('\0')
         .to_string();
-    info!("gkey reply {}", text);
+    info!("{} reply {}", if rekey { "grekey" } else { "gkey" }, text);
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let ks = v.get("key").and_then(|x| x.as_str()).ok_or("no key")?;
     let raw: String = ks.chars().filter(|c| c.is_ascii_hexdigit()).collect();
@@ -1675,7 +1693,17 @@ fn fetch_group_key(
     let mut k = [0u8; 32];
     k.copy_from_slice(&b[..32]);
     keys.lock().unwrap().group = Some(k);
+    if !rekey {
+        send_frame(&mut c, ACK_GKEY, &[]).map_err(|e| e.to_string())?;
+    }
     Ok(b.len())
+}
+
+/// One-shot rekey probe using the current session key written by the daemon.
+pub fn try_grekey(master: &str) -> Result<usize, String> {
+    let sk = sim_key()?;
+    let keys = Arc::new(Mutex::new(Keys::default()));
+    fetch_group_key_kind(master, &sk, &sk, &keys, true)
 }
 
 fn fetch_keys(s: &mut TcpStream, cfg: &mut Config, sk: &[u8; 32], keys: &Arc<Mutex<Keys>>) {
@@ -1718,6 +1746,7 @@ fn fetch_keys(s: &mut TcpStream, cfg: &mut Config, sk: &[u8; 32], keys: &Arc<Mut
                                     let mut k = [0u8; 32];
                                     k.copy_from_slice(&b[..32]);
                                     keys.lock().unwrap().group = Some(k);
+                                    let _ = send_frame(s, ACK_GKEY, &[]);
                                 }
                             }
                         }
@@ -5004,9 +5033,30 @@ pub fn run_hostapd_events(cfg: Config, keys: Arc<Mutex<Keys>>, ifaces: Vec<Strin
 
 pub fn run_stamon(cfg: Config, keys: Arc<Mutex<Keys>>, ifaces: Vec<String>) {
     std::thread::spawn(move || {
+        // Rekey well inside the master's 3600 s lifetime and its 3150 s
+        // rekey window. A single GKEY at onboarding is not enough: after an
+        // expired key, cfg_server drops EID2 before it reaches the node.
+        const REKEY_INTERVAL: Duration = Duration::from_secs(300);
+        let mut last_rekey = Instant::now()
+            .checked_sub(REKEY_INTERVAL)
+            .unwrap_or_else(Instant::now);
         let mut warned = false;
         loop {
             std::thread::sleep(Duration::from_secs(15));
+            if last_rekey.elapsed() >= REKEY_INTERVAL {
+                let (session, alternate) = {
+                    let k = keys.lock().unwrap();
+                    (k.session, k.group_session)
+                };
+                if let Some(sk) = session.or(alternate) {
+                    let alt = alternate.unwrap_or(sk);
+                    match fetch_group_key_kind(&cfg.master, &sk, &alt, &keys, true) {
+                        Ok(_) => info!("group rekey stored"),
+                        Err(e) => warn!("group rekey: {}", e),
+                    }
+                }
+                last_rekey = Instant::now();
+            }
             let gk = keys.lock().unwrap().group;
             let Some(gk) = gk else {
                 if !warned {

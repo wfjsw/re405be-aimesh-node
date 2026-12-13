@@ -35,6 +35,9 @@ pub const ACK_GROUPID: u8 = 42;
 pub const REQ_FWSTATUS: u8 = 34;
 pub const REQ_GKEY: u8 = 20;
 pub const RSP_GKEY: u8 = 21;
+pub const ACK_GKEY: u8 = 22;
+pub const REQ_GREKEY: u8 = 23;
+pub const RSP_GREKEY: u8 = 24;
 pub const REQ_WEVENT: u8 = 25;
 pub const RSP_STEER: u8 = 29;
 /// Client list upload. Not a WEVENT variant: cm_processREQ_CLIENTLIST
