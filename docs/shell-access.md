@@ -168,6 +168,18 @@ Web UI password unless that is an intentional local choice. The `enable`
 command creates the boot link, and `start` starts the service that is already
 present on the RE. It is not necessary to install a package.
 
+This RE's dropbear build uses `getpwnam`/`crypt`, not `getspnam`. `passwd` may
+therefore update `/etc/shadow` while dropbear still reads `root:x` in
+`/etc/passwd`. If that happens, mirror the hash into `/etc/passwd`:
+
+```sh
+root_hash=$(awk -F: '$1 == "root" { print $2 }' /etc/shadow)
+sed -i "s|^root:x:|root:$root_hash:|" /etc/passwd
+grep '^root:' /etc/passwd /etc/shadow
+```
+
+Do not close the working telnet session until `ssh root@<RE>` succeeds.
+
 If `passwd` fails, remain in the telnet session and retry; do not close the
 only working shell. If dropbear fails to start, inspect the existing service
 and configuration without overwriting them:

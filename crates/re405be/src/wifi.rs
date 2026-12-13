@@ -1711,6 +1711,46 @@ fn finish_vap(ap: &Ap, cfg: &ApCfg) -> Result<(), String> {
     Err(format!("{} did not come up", ap.ifname))
 }
 
+/// Set the radio channel through the RE's own driver, not through the master.
+/// The stock hostapd may own the active channel, so this must not write
+/// `channel=` into our second hostapd's configuration.
+fn align_channel(ap: &Ap, cfg: &ApCfg) -> Result<(), String> {
+    let channel = if ap.band5 {
+        cfg.channel_5g
+    } else {
+        cfg.channel_2g
+    };
+    let Some(channel) = channel.filter(|c| *c > 0) else {
+        return Ok(());
+    };
+    let target = u32::from(channel);
+    if dev_channel(ap.ifname) == Some(target) {
+        return Ok(());
+    }
+    let value = channel.to_string();
+    if !run(
+        "/bin/sh",
+        &["/usr/sbin/cfg80211tool", ap.ifname, "channel", &value],
+    ) {
+        return Err(format!(
+            "{}: failed to select channel {}",
+            ap.ifname, channel
+        ));
+    }
+    for _ in 0..20 {
+        sleep(Duration::from_millis(100));
+        if dev_channel(ap.ifname) == Some(target) {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "{}: channel {} requested, current {:?}",
+        ap.ifname,
+        channel,
+        dev_channel(ap.ifname)
+    ))
+}
+
 /// Tear the VAP down and build it again from scratch.
 fn rebuild(ap: &Ap, cfg: &ApCfg) -> Result<(), String> {
     if cfg.mlo && ap.role == Role::Main {
