@@ -94,6 +94,12 @@ there is no valid candidate and no BTM. This is separate from the EID2 parser
 and from the client's 11v support. `EE:81:41:AC:07:16` was not present in either
 RE `all_sta` listing at the final check.
 
+A subsequent manual `action_id=3` (`ForceRoam`) BTM moved `12:10` off `ath09`.
+The master's `clientlist.json` then listed it on `5G_1` with `rssi=-51`, versus
+`-97` on the RE. This proves that the client can move; it does not prove that
+the automatic `sta_monitor` path has recovered from its `-99` candidate.
+`EE:81` was listed on the master's `5G_2` with `rssi=-57`.
+
 ## 节点侧
 
 - conf 固定 `bss_transition=1` / `rrm_neighbor_report=1` / `rrm_beacon_report=1`。
