@@ -1,0 +1,90 @@
+#!/bin/sh
+# Start the AiMesh node from persistent storage on the RE405BE.
+# Installed as /etc/init.d/S97aimesh by scripts/deploy.sh.
+BIN=/tp_data/nodepkg/aimesh-node
+CFG=/tp_data/nodepkg/aimesh-br.json
+RUNTIME_CFG=/tmp/aimesh-br.json
+WRAPPER_PID=/var/run/aimesh-node-wrapper.pid
+NODE_PID=/var/run/aimesh-node.pid
+LOG=/tmp/node.log
+
+log() {
+    echo "S97aimesh: $*" > /dev/kmsg 2>/dev/null
+    echo "$(date +%H:%M:%S) $*" >> /tmp/s97.log 2>/dev/null
+}
+
+running() {
+    [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null
+}
+
+start() {
+    [ -x "$BIN" ] || { log "binary missing: $BIN"; return 1; }
+    [ -f "$CFG" ] || { log "config missing: $CFG"; return 1; }
+    if running "$WRAPPER_PID"; then
+        echo "already running"
+        return 0
+    fi
+    # The previous S97aimesh had no wrapper PID. Clean its node and listeners
+    # before starting, or a manual deploy leaves two daemons and two hostapd
+    # clients behind.
+    stop
+    # Preserve deliberate runtime edits, but boot from persistent storage when
+    # /tmp was wiped. deploy.sh refreshes both copies on every deployment.
+    [ -f "$RUNTIME_CFG" ] || cp "$CFG" "$RUNTIME_CFG"
+    log "starting node"
+    (
+        while :; do
+            AIMESH_FAST="${AIMESH_FAST:-1}" \
+            AIMESH_GROUPID_MAX="${AIMESH_GROUPID_MAX:-8}" \
+                "$BIN" "$RUNTIME_CFG" >> "$LOG" 2>&1 &
+            child=$!
+            echo "$child" > "$NODE_PID"
+            wait "$child"
+            sleep 3
+        done
+    ) &
+    echo $! > "$WRAPPER_PID"
+    echo "started"
+}
+
+stop() {
+    if [ -f "$NODE_PID" ]; then
+        kill "$(cat "$NODE_PID")" 2>/dev/null || true
+    fi
+    if [ -f "$WRAPPER_PID" ]; then
+        kill "$(cat "$WRAPPER_PID")" 2>/dev/null || true
+    fi
+    # Legacy wrappers did not record their PID. Match only this project's
+    # binary and its hostapd_cli clients, never stock hostapd processes.
+    for p in $(ps | awk '/[n]odepkg\/aimesh-node/ {print $1}'); do
+        kill "$p" 2>/dev/null || true
+    done
+    for p in $(ps | awk '/[h]ostapd_cli .*\/var\/run\/aim/ {print $1}'); do
+        kill "$p" 2>/dev/null || true
+    done
+    rm -f "$NODE_PID" "$WRAPPER_PID"
+    echo "stopped"
+}
+
+case "${1:-start}" in
+    start)
+        # rcS can run before the UBIFS payload is mounted.
+        n=0
+        while [ ! -x "$BIN" ] && [ "$n" -lt 120 ]; do
+            usleep 500000
+            n=$((n + 1))
+        done
+        start
+        ;;
+    stop) stop ;;
+    restart) stop; sleep 1; start ;;
+    status)
+        if running "$WRAPPER_PID"; then
+            echo "running: wrapper=$(cat "$WRAPPER_PID") node=$(cat "$NODE_PID" 2>/dev/null)"
+        else
+            echo "stopped"
+            exit 1
+        fi
+        ;;
+    *) echo "usage: $0 {start|stop|restart|status}"; exit 2 ;;
+esac
