@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/aimesh", "crates/re405be", "crates/node-bin"]
+resolver = "2"
+
+[profile.release]
+strip = true
+lto = "fat"
+panic = "abort"
+codegen-units = 1
+# size over speed: crypto here runs at human pace, flash on the RE is tight
+opt-level = "z"
