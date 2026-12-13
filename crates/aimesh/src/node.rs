@@ -666,6 +666,14 @@ fn apply_remote_credentials(cfg: &mut Config, v: &serde_json::Value) {
             }
         }
     }
+    // The AP fields are initialized from the JSON before onboarding. If they
+    // were empty too, RSP_CHK must fill them or the AP loop has no VAP to start.
+    if cfg.ap_ssid.is_empty() {
+        cfg.ap_ssid = cfg.ssid.clone();
+    }
+    if cfg.ap_psk.is_empty() {
+        cfg.ap_psk = cfg.psk.clone();
+    }
 }
 fn groupid_exchange(cfg: &Config, our_mac: [u8; 6], obkey: &[u8; 32]) -> Option<(String, String)> {
     // A GROUPID NAK makes the master close the connection, so every attempt gets
@@ -6672,6 +6680,8 @@ rx_bitrate=866.7 MBit/s
         assert_eq!(cfg.cfg_key, "new-mesh-key");
         cfg.ssid.clear();
         cfg.psk.clear();
+        cfg.ap_ssid.clear();
+        cfg.ap_psk.clear();
         apply_remote_credentials(
             &mut cfg,
             &serde_json::json!({
@@ -6681,6 +6691,8 @@ rx_bitrate=866.7 MBit/s
         );
         assert_eq!(cfg.ssid, "learned-vap");
         assert_eq!(cfg.psk, "learned-vap-key");
+        assert_eq!(cfg.ap_ssid, "learned-vap");
+        assert_eq!(cfg.ap_psk, "learned-vap-key");
         apply_remote_credentials(
             &mut cfg,
             &serde_json::json!({"wl0.1_ssid": "other", "wl0.1_wpa_psk": "other-key"}),

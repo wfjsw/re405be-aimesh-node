@@ -35,6 +35,10 @@ struct FileConfig {
     ssid: String,
     #[serde(default)]
     psk: String,
+    #[serde(default = "def_backhaul")]
+    backhaul: String,
+    #[serde(default = "def_backhaul_if")]
+    backhaul_if: String,
     #[serde(default)]
     ap_ifaces: Vec<String>,
     #[serde(default)]
@@ -148,6 +152,19 @@ fn def_tcode() -> String {
 }
 fn def_key_path() -> String {
     "/etc/aimesh-node/rsa.pem".into()
+}
+fn def_backhaul() -> String {
+    "wired".into()
+}
+fn def_backhaul_if() -> String {
+    "ath0".into()
+}
+fn nonempty(value: &str) -> Option<&str> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 /// Master's LAN MAC from the ARP table. The master's obd_monitor only accepts
@@ -597,6 +614,13 @@ fn main() {
     let ap_wps = std::env::var("AIMESH_AP_WPS")
         .map(|v| v != "0")
         .unwrap_or(false);
+    wifi::prepare_backhaul(
+        &fc.backhaul,
+        &fc.backhaul_if,
+        nonempty(&fc.ssid),
+        nonempty(&fc.psk),
+    )
+    .unwrap_or_else(|e| panic!("backhaul setup: {e}"));
     let cfg = Config {
         iface,
         send_iface: fc.send_iface,
@@ -741,7 +765,24 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_parallel, remote_value, wifi, FileConfig};
+    use super::{apply_parallel, nonempty, remote_value, wifi, FileConfig};
+
+    #[test]
+    fn json_backhaul_defaults_to_wired_ath0() {
+        let cfg: FileConfig = serde_json::from_str("{}").expect("default config");
+        assert_eq!(cfg.backhaul, "wired");
+        assert_eq!(cfg.backhaul_if, "ath0");
+    }
+
+    #[test]
+    fn empty_json_credentials_remain_empty() {
+        let cfg: FileConfig =
+            serde_json::from_str(r#"{"ssid":"","psk":""}"#).expect("empty credentials");
+        assert_eq!(cfg.ssid, "");
+        assert_eq!(cfg.psk, "");
+        assert_eq!(nonempty(&cfg.ssid), None);
+        assert_eq!(nonempty(&cfg.psk), None);
+    }
 
     // Configs written before the array form carried the single extra SSID on two
     // flat keys; `guest_*` and the older `elective_*` both have to keep loading

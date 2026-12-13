@@ -4,6 +4,8 @@
 
 Edit `config/aimesh-node.json` on the host. Deployment installs it as `/tp_data/nodepkg/aimesh-br.json`; the running node reads `/tmp/aimesh-br.json`.
 
+This JSON supplies bootstrap and local RE hardware settings only; it is not a copy of the master's Wi-Fi configuration. Front-haul Wi-Fi settings are learned and updated from the master during onboarding.
+
 Example:
 
 ```json
@@ -12,8 +14,10 @@ Example:
   "master": "192.168.50.1",
   "master_mac": null,
   "model": "RE405BE",
-  "ssid": "REPLACE_WITH_MESH_SSID",
-  "psk": "REPLACE_WITH_MASTER_OBKEY",
+  "ssid": "",
+  "psk": "",
+  "backhaul": "wired",
+  "backhaul_if": "ath0",
   "ap_ifaces": ["ath09", "ath16"],
   "ap_auth": "psk2sae",
   "ap_crypto": "aes+gcmp256",
@@ -38,9 +42,11 @@ Example:
 | `master_mac` | Master's LAN MAC; `null` discovers it through the ARP table. |
 | `model` | Node model reported to the master; the example uses `RE405BE`. |
 | `tcode` | Region code, for example `US/01`. |
-| `ssid` | Main mesh SSID and the default for `ap_ssid`. |
-| `psk` | Onboarding/backhaul key and the default for `ap_psk`; not necessarily a Guest password. |
-| `ap_ssid` / `ap_psk` | Optional main-VAP SSID/password overrides. |
+| `ssid` | Optional bootstrap SSID and the default for `ap_ssid`. Empty means learn automatically; wireless backhaul uses WPS. |
+| `psk` | Optional bootstrap/backhaul key and the default for `ap_psk`. Empty means learn automatically; not necessarily a Guest password. |
+| `backhaul` | `wired` (default) uses Ethernet and needs no wireless station setup. `wireless` joins the backhaul on `backhaul_if`, using `ssid`/`psk` when supplied or WPS when they are empty. |
+| `backhaul_if` | Local wireless station interface for `wireless` backhaul; defaults to `ath0`. |
+| `ap_ssid` / `ap_psk` | Optional main-VAP SSID/password overrides; `null` falls back to `ssid`/`psk`, including empty values. |
 | `ap_auth` | `psk2sae`, `psk2`, `sae`, or `open`. |
 | `ap_crypto` | For example `aes+gcmp256`; must be compatible with the master. |
 | `ap_ifaces` | Main mesh VAP names, normally `ath09` and `ath16`. |

@@ -56,6 +56,9 @@ stop() {
     fi
     # Legacy wrappers did not record their PID. Match only this project's
     # binary and its hostapd_cli clients, never stock hostapd processes.
+    for p in $(ps | awk '/[S]97aimesh/ {print $1}'); do
+        [ "$p" = "$$" ] || kill "$p" 2>/dev/null || true
+    done
     for p in $(ps | awk '/[n]odepkg\/aimesh-node/ {print $1}'); do
         kill "$p" 2>/dev/null || true
     done
@@ -63,6 +66,8 @@ stop() {
         kill "$p" 2>/dev/null || true
     done
     rm -f "$NODE_PID" "$WRAPPER_PID"
+    # The old node can still hold TCP/UDP 7788 until its process exits.
+    sleep 1
     echo "stopped"
 }
 

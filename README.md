@@ -23,10 +23,12 @@ git clone https://github.com/wfjsw/re405be-aimesh-node.git
 cd re405be-aimesh-node
 rustup target add aarch64-unknown-linux-musl
 cp config/aimesh-node.example.json config/aimesh-node.json
-# Edit config/aimesh-node.json: at least master, ssid, and psk
+# Edit config/aimesh-node.json: at least master; choose wired or wireless backhaul
 ./scripts/build.sh
 HOST=192.168.50.119 SSHPASS='your-re-password' START=1 ./scripts/deploy.sh
 ```
+
+The JSON is bootstrap and local RE hardware configuration only, not a copy of the master's Wi-Fi configuration. The default `wired` backhaul uses Ethernet; `wireless` uses the local interface named by `backhaul_if` (default `ath0`). A wireless backhaul uses the supplied `ssid`/`psk`, or WPS when both are empty. Empty credentials are valid and are learned automatically; do not replace them with laboratory values.
 
 `START=1` restarts only the node on the RE; it does not restart the master. The deployment script installs:
 

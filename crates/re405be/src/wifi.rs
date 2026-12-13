@@ -32,6 +32,10 @@ use std::time::Duration;
 
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin";
 const CTRL_DIR: &str = "/var/run/aim";
+const BACKHAUL_CONF: &str = "/tmp/ws.conf";
+const BACKHAUL_PERSISTENT_CONF: &str = "/tp_data/nodepkg/ws.conf";
+const BACKHAUL_CTRL: &str = "/tmp/wsctl";
+const BACKHAUL_LOG: &str = "/tmp/wps.log";
 /// Data path for the MLD: the links carry no `bridge=` of their own.
 const BRIDGE: &str = "br-lan";
 
