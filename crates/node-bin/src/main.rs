@@ -797,6 +797,7 @@ mod tests {
     // A pushed plan names the slot through its VAP and fills that entry only.
     #[test]
     fn push_plan_fills_the_slot_it_names() {
+        use aimesh::push::{AuthMode, Band, Crypto, DesiredBss, Pmf};
         let bss = |ifname: &str, ssid: &str| DesiredBss {
             ifname: ifname.into(),
             master_vif: "wl0.1".into(),

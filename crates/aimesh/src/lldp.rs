@@ -248,6 +248,7 @@ impl Lldp {
     /// (including "auto" already resolved to one) is split into its wired
     /// members for RX while the bridge itself stays the TX device; an explicit
     /// port is used for both directions.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         iface: &str,
         send_iface: Option<&str>,
