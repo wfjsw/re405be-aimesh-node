@@ -1,0 +1,19 @@
+# Build outputs
+/target/
+# Local configuration (never commit secrets)
+/config/aimesh-node.json
+/aimesh-node.json
+/tools/shell/state.json
+# Runtime logs and temporary deployment artifacts
+*.log
+*.pid
+*.new
+*.bak
+*.bak-*
+# Editor/OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+# Node helpers (no dependencies required)
+node_modules/
