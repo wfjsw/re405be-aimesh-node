@@ -94,6 +94,19 @@ there is no valid candidate and no BTM. This is separate from the EID2 parser
 and from the client's 11v support. `EE:81:41:AC:07:16` was not present in either
 RE `all_sta` listing at the final check.
 
+A second cause of `-99` is channel mismatch: the RE and master must use the
+same channel for `sta_monitor` to receive the client's frames. The lab RE was
+on 2.4G channel 10 while the master was on channel 2; 5G was 40 versus 48.
+`channel_2g`/`channel_5g` now align the RE through `cfg80211tool` without
+writing a second `channel=` into the VAP's hostapd configuration. A monitor
+result of `-99` still means "no usable measurement", not necessarily a weak
+client.
+
+For clients without 11v, the node now uses the native kickout path: it adds the
+ACL deny, uses `deauthenticate` instead of BTM, and falls back to deauthentication
+when hostapd returns `FAIL` for a BTM request. A client with no usable master
+candidate is left alone rather than blindly kicked.
+
 A subsequent manual `action_id=3` (`ForceRoam`) BTM moved `12:10` off `ath09`.
 The master's `clientlist.json` then listed it on `5G_1` with `rssi=-51`, versus
 `-97` on the RE. This proves that the client can move; it does not prove that

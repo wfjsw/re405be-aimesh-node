@@ -27,9 +27,14 @@ Verified 2026-11-15 on the lab RE (Windows client associated, MFP flag set,
 # 1. clone params (exit status lies: it returns 44/255 even on success)
 wlanconfig ath09 create wlandev wifi0 wlanmode ap vapid 6 -cfg80211
 iw phy phy1 interface add ath09 type __ap
-# 2. conf in /tmp, channel copied from the radio so the phy does not retune
+# 2. conf in /tmp, channel inherited from the radio so the phy does not retune
 hostapd /tmp/aimesh-ath09.conf &
 ```
+
+`channel_2g` and `channel_5g` are optional local bootstrap settings. When set,
+the node aligns each VAP with `cfg80211tool <vap> channel <n>` before starting
+hostapd. This keeps the RE and master on the same channel for `sta_monitor`
+without adding `channel=` to a second hostapd on the same PHY.
 
 `vapid` must not collide with an existing BSS of that radio (`ath01` uses 1).
 Check with `/sys/class/net/*/address`: the BSSID is derived from the radio MAC

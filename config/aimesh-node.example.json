@@ -14,6 +14,8 @@
   "ap_psk": null,
   "ap_auth": "psk2sae",
   "ap_crypto": "aes+gcmp256",
+  "channel_2g": 2,
+  "channel_5g": 48,
   "ap_ifaces": ["ath09", "ath16"],
   "mlo": true,
   "parallel_aps": [],

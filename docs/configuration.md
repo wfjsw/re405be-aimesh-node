@@ -21,6 +21,8 @@ Example:
   "ap_ifaces": ["ath09", "ath16"],
   "ap_auth": "psk2sae",
   "ap_crypto": "aes+gcmp256",
+  "channel_2g": 2,
+  "channel_5g": 48,
   "cfg_key": "AAAABBBBCCCCDDDDEEEEFFFF00001111",
   "cfg_group": "F3A358C32DEFD786DB3E7388E5C16452",
   "key_path": "/tp_data/nodepkg/rsa.pem",
@@ -45,6 +47,7 @@ Example:
 | `ssid` | Optional bootstrap SSID and the default for `ap_ssid`. Empty means learn automatically; wireless backhaul uses WPS. |
 | `psk` | Optional bootstrap/backhaul key and the default for `ap_psk`. Empty means learn automatically; not necessarily a Guest password. |
 | `backhaul` | `wired` (default) uses Ethernet and needs no wireless station setup. `wireless` joins the backhaul on `backhaul_if`, using `ssid`/`psk` when supplied or WPS when they are empty. |
+| `channel_2g` / `channel_5g` | Optional master channels. Set these to the master's current channels so its `sta_monitor` can hear RE clients. `null` or `0` leaves the current RE channel alone. `wl0_channel`/`wl1_channel` in `RSP_CHK` override them when present. |
 | `backhaul_if` | Local wireless station interface for `wireless` backhaul; defaults to `ath0`. |
 | `ap_ssid` / `ap_psk` | Optional main-VAP SSID/password overrides; `null` falls back to `ssid`/`psk`, including empty values. |
 | `ap_auth` | `psk2sae`, `psk2`, `sae`, or `open`. |

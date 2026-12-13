@@ -511,6 +511,16 @@ pub fn bss_tm_req_args_opt(sta: &str, neighbor: Option<&str>, block_secs: u64) -
     v
 }
 
+/// roamast skips BTM for a station without 11v and kicks it after the ACL
+/// update. Keep the BTM command untouched for capable stations.
+fn steer_args(sta: &str, neighbor: Option<&str>, block_secs: u64, support_11v: u8) -> Vec<String> {
+    if support_11v == 0 {
+        vec!["deauthenticate".to_string(), norm_mac(sta)]
+    } else {
+        bss_tm_req_args_opt(sta, neighbor, block_secs)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Deny list (local enforcement while a client is steered away)
 // ---------------------------------------------------------------------------
@@ -776,7 +786,9 @@ pub mod glue {
         }
     }
 
-    /// Put the station on the ACL and send the BTM request.
+    /// Put the station on the ACL, then BTM it or deauthenticate it if it lacks
+    /// 11v. hostapd reports a successful command with `OK`, not merely by
+    /// producing output (`bss_tm_req` returns `FAIL` for unsupported clients).
     pub fn steer_away(
         iface: &str,
         list: &mut DenyList,
@@ -794,8 +806,17 @@ pub mod glue {
                 sta.to_ascii_lowercase(),
             ],
         );
-        let args = super::bss_tm_req_args_opt(sta, neighbor, block);
-        hostapd_cli(iface, &args).is_some()
+        let support_11v = support_11k(iface, sta);
+        let args = super::steer_args(sta, neighbor, block, support_11v);
+        let out = hostapd_cli(iface, &args);
+        // If hostapd omitted ext_capab, its FAIL is still the native no-11v
+        // signal; do not leave such a client associated without a kickout.
+        if support_11v != 0 && out.as_deref().map(str::trim) == Some("FAIL") {
+            let args = super::steer_args(sta, neighbor, block, 0);
+            hostapd_cli(iface, &args).is_some_and(|out| out.trim() == "OK")
+        } else {
+            out.is_some_and(|out| out.trim() == "OK")
+        }
     }
 }
 
@@ -1099,6 +1120,23 @@ mod tests {
                 "disassoc_imminent=1",
                 "disassoc_timer=30",
             ]
+        );
+    }
+
+    #[test]
+    fn non_11v_stations_deauthenticate_without_btm() {
+        let sta = "aa:bb:cc:00:11:22";
+        let neighbor = "neighbor=aa:bb:cc:00:11:33,0,115,36,1";
+        let no_11v = "aa:bb:cc:00:11:22\n\text_capab=040800\n";
+        assert_eq!(support_11k_from_all_sta(no_11v, sta), Some(0));
+        assert_eq!(
+            steer_args(sta, Some(neighbor), 30, 0),
+            vec!["deauthenticate", "aa:bb:cc:00:11:22"]
+        );
+        // The 11v path remains exactly the existing BTM command.
+        assert_eq!(
+            steer_args(sta, Some(neighbor), 30, 1),
+            bss_tm_req_args(sta, neighbor, 30)
         );
     }
 

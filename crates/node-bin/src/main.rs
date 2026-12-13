@@ -49,6 +49,11 @@ struct FileConfig {
     ap_auth: Option<String>,
     #[serde(default)]
     ap_crypto: Option<String>,
+    // Optional master channels. Leave unset to inherit the current RE channel.
+    #[serde(default)]
+    channel_2g: Option<u8>,
+    #[serde(default)]
+    channel_5g: Option<u8>,
     // Multi-link build of the mesh pair. Off unless set, so nothing changes for
     // an existing node.
     #[serde(default)]
@@ -431,6 +436,18 @@ fn spawn_remote_apply(apc: std::sync::Arc<std::sync::Mutex<wifi::ApCfg>>, keys: 
                     changed |= cfg.crypto != c;
                     cfg.crypto = c;
                 }
+                // Some RSP_CHK payloads include these; retain the local
+                // bootstrap channels when the master sends only capabilities.
+                if let Some(v) = get("wl0_channel") {
+                    let c = v.parse::<u8>().ok().filter(|c| *c > 0);
+                    changed |= cfg.channel_2g != c;
+                    cfg.channel_2g = c;
+                }
+                if let Some(v) = get("wl1_channel") {
+                    let c = v.parse::<u8>().ok().filter(|c| *c > 0);
+                    changed |= cfg.channel_5g != c;
+                    cfg.channel_5g = c;
+                }
                 // Parallel SSIDs come from the push plan: the master names one
                 // BSS per extra SSID and band, and the plan already carries the
                 // slot as the VAP name.
@@ -716,6 +733,8 @@ fn main() {
             .mld_mac
             .clone()
             .unwrap_or_else(|| wifi::MLD_MAC.to_string()),
+        channel_2g: fc.channel_2g,
+        channel_5g: fc.channel_5g,
     }));
     spawn_mesh_aps(apc.clone(), ap_wps);
     spawn_remote_apply(apc.clone(), keys.clone());

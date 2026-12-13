@@ -26,6 +26,14 @@ else
     passwd root
 fi
 
+# This dropbear build uses getpwnam/crypt, not getspnam. If passwd only wrote
+# /etc/shadow, mirror root's hash into /etc/passwd as well.
+root_hash=$(awk -F: '$1 == "root" { print $2 }' /etc/shadow)
+root_field=$(awk -F: '$1 == "root" { print $2 }' /etc/passwd)
+if [ "$root_field" = "x" ] && [ -n "$root_hash" ] && [ "$root_hash" != "x" ]; then
+    sed -i "s|^root:x:|root:$root_hash:|" /etc/passwd
+fi
+
 mkdir -p /tp_data/ovl/etc/upper /tp_data/ovl/etc/work
 
 # Do not replace an existing section or any other stock fstab settings.

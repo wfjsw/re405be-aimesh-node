@@ -293,6 +293,11 @@ pub struct ApCfg {
     pub parallel_aps: Vec<ParallelAp>,
     /// MLD address; empty means [`MLD_MAC`].
     pub mld_mac: String,
+    /// Optional master channels. None leaves the current radio channel alone.
+    /// Matching channels are required for the master's sta_monitor to hear a
+    /// client that is associated with this RE rather than with the master.
+    pub channel_2g: Option<u8>,
+    pub channel_5g: Option<u8>,
 }
 
 /// One parallel SSID: what clients of that network see.
@@ -318,6 +323,8 @@ impl Default for ApCfg {
             mlo: false,
             parallel_aps: Vec::new(),
             mld_mac: MLD_MAC.to_string(),
+            channel_2g: None,
+            channel_5g: None,
         }
     }
 }
@@ -1716,6 +1723,7 @@ fn rebuild(ap: &Ap, cfg: &ApCfg) -> Result<(), String> {
     wlanconfig(&[ap.ifname, "destroy"]);
     ensure_radio_up(ap.radio);
     create_vap(ap, None)?;
+    align_channel(ap, cfg)?;
     finish_vap(ap, cfg)
 }
 
@@ -1817,6 +1825,7 @@ fn rebuild_mld(cfg: &ApCfg) -> Result<(), String> {
     run("ip", &["link", "set", MLD_IF, "up"]);
     for ap in MESH {
         create_vap(ap, Some(MLD_IF))?;
+        align_channel(ap, cfg)?;
     }
     // Conf first for both links: they have to agree apart from the link, and
     // `mld_link_macs` needs both real addresses, which only exist now.
@@ -1905,6 +1914,7 @@ pub fn apply(ap: &Ap, cfg: &ApCfg) -> Result<(), String> {
     if !is_up(ap) {
         return rebuild(ap, cfg);
     }
+    align_channel(ap, cfg)?;
     let (ssid, psk, _) = creds_for(ap, cfg);
     let want = render_current(ap, cfg)?;
     let have = std::fs::read_to_string(conf_path(ap)).unwrap_or_default();

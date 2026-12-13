@@ -4781,9 +4781,10 @@ fn denies() -> std::sync::MutexGuard<'static, steer_api::DenyList> {
 /// The order is turned into a BTM request on the VAP the station actually sits
 /// on, plus a temporary ACL deny so it cannot come straight back; the band,
 /// operating class and neighbor element come from that VAP, not from the
-/// master's band spelling. When a group key is available the order is echoed
-/// back to the master as a RAST roam report (EID 7) on the STAMON channel, the
-/// same key and frame type the periodic report uses.
+/// master's band spelling. As in native roamast, a client without 11v gets a
+/// deauthentication instead of a BTM request. When a group key is available the
+/// order is echoed back to the master as a RAST roam report (EID 7) on the
+/// STAMON channel, the same key and frame type the periodic report uses.
 ///
 /// `master` is the master address for that report, `gk` its key; without
 /// either the steering still happens and only the echo is skipped.
@@ -4838,7 +4839,10 @@ pub fn steer_for(body: &str, master: &str, gk: Option<&[u8; 32]>) -> usize {
             )
         };
         if !ok {
-            warn!("steer {}: bss_tm_req failed on {}", cmd.sta, iface);
+            warn!(
+                "steer {}: BTM/deauthentication failed on {}",
+                cmd.sta, iface
+            );
             continue;
         }
         sent += 1;
