@@ -1480,17 +1480,28 @@ fn handshake_with(
         Err(e) => info!("probe beat on join sock: {:?}", e.kind()),
     }
     keys.lock().unwrap().joined = true;
-    // Report neighbors on THIS connection, while the session is still
-    // authorized: any NAK from a later packet makes the master close.
+    // Report neighbors immediately, before a stale record expires.
+    // Any NAK from a later packet makes the master close.
     // Full body from the same builder the keepalive uses: flat station fields,
     // the double-encoded nbr_data and the model_name the topology page reads.
     let mut rpt = rpt_body(cfg, &our_mac, &iface_mac).into_bytes();
     rpt.push(0);
-    let _ = send_frame(&mut s, REQ_RPT, &aes_encrypt(&sk_mesh, &rpt));
-    let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
-    match read_frame_to(&mut s) {
-        Ok(r) => info!("RPT reply type {} len {}", r.typ, r.payload.len()),
-        Err(e) => info!("RPT no reply: {}", e),
+    // cm_processREQ_JOIN returns 1 after RSP_JOIN, so the JOIN socket is
+    // already closed. A fresh connection is required for the record's RPT
+    // timestamp and for the reply; using the old socket only yields EOF.
+    let rpt_addr = s
+        .peer_addr()
+        .unwrap_or_else(|_| format!("{}:7788", cfg.master).parse().unwrap());
+    match TcpStream::connect_timeout(&rpt_addr, Duration::from_secs(5)) {
+        Ok(mut rpt_s) => {
+            let _ = send_frame(&mut rpt_s, REQ_RPT, &aes_encrypt(&sk_mesh, &rpt));
+            let _ = rpt_s.set_read_timeout(Some(Duration::from_millis(1500)));
+            match read_frame_to(&mut rpt_s) {
+                Ok(r) => info!("RPT reply type {} len {}", r.typ, r.payload.len()),
+                Err(e) => info!("RPT no reply: {}", e),
+            }
+        }
+        Err(e) => info!("RPT connect: {}", e),
     }
     // Only now acknowledge the JOIN: the master stamps the record's joinTime in
     // the wake of a JOIN from an RPT that arrives while our MAC is still in nvram
@@ -1784,6 +1795,9 @@ pub fn run_onboarding(
         // manual /tmp/aimesh.force tripwire). Started true so a node that was
         // already in cfg_relist re-joins on boot without anyone touching it.
         let mut retry = true;
+        // Age is a scheduled rejoin, not a failed-handshake backoff. Keep the
+        // ordinary failure delay for NAK/connect errors only.
+        let mut retry_fast = false;
         // Once a JOIN has been accepted, the master keeps the IP-keyed session
         // authorized and NAKs every further JOIN from that IP ("RE had
         // authorized, RE is invalid!"). So after success we resume keepalive on
@@ -1844,6 +1858,7 @@ pub fn run_onboarding(
                 last_gen = gen;
                 if attempt {
                     retry = false;
+                    retry_fast = false;
                     if force {
                         fail_streak = 0;
                     }
@@ -1903,11 +1918,13 @@ pub fn run_onboarding(
                                         BeatEnd::Nak => {
                                             info!("keepalive NAK streak, re-handshake");
                                             retry = true;
+                                            retry_fast = false;
                                             break;
                                         }
                                         BeatEnd::Connect => {
                                             info!("keepalive cannot reach master, re-handshake");
                                             retry = true;
+                                            retry_fast = false;
                                             break;
                                         }
                                         // The master drops the record ~60 s after a
@@ -1917,6 +1934,7 @@ pub fn run_onboarding(
                                         BeatEnd::Age => {
                                             info!("keepalive max age, re-handshake");
                                             retry = true;
+                                            retry_fast = true;
                                             break;
                                         }
                                     }
@@ -1950,11 +1968,16 @@ pub fn run_onboarding(
                                 oracle_eof, nak_eof_streak
                             );
                             retry = true;
+                            retry_fast = false;
                         }
                     }
                 }
             }
-            let delay = if retry {
+            let delay = if retry && retry_fast {
+                // reJoinMaxTime is 60 s; do not add the ordinary 30 s steady
+                // failure backoff to the ~48 s keepalive age.
+                800
+            } else if retry {
                 // retry is only set by a failed handshake or by a dying
                 // keepalive, both at the obstatus evaluated here.
                 let ob_now = *obstatus.lock().unwrap();
@@ -4887,11 +4910,21 @@ fn sim_group_key() -> Result<[u8; 32], String> {
 /// listener. The real emitter is the master's `rast` (absent right now), so this
 /// is how the inbound path is exercised end to end.
 pub fn sim_notify(body: &str) -> Result<u8, String> {
+    sim_notify_type(RSP_STEER, body)
+}
+
+/// Feed a configuration notification to the local listener, using the same
+/// session key as a live master connection. This is a diagnostic entry point
+/// for testing Guest/VLAN application without changing the master.
+pub fn sim_cfg(body: &str) -> Result<u8, String> {
+    sim_notify_type(RSP_RPT, body)
+}
+
+fn sim_notify_type(typ: u8, body: &str) -> Result<u8, String> {
     let key = sim_key()?;
     let mut s = TcpStream::connect("127.0.0.1:7788").map_err(|e| e.to_string())?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-    send_frame(&mut s, RSP_STEER, &aes_encrypt(&key, body.as_bytes()))
-        .map_err(|e| e.to_string())?;
+    send_frame(&mut s, typ, &aes_encrypt(&key, body.as_bytes())).map_err(|e| e.to_string())?;
     match read_frame_to(&mut s) {
         Ok(f) => Ok(f.typ),
         Err(_) => Ok(0),

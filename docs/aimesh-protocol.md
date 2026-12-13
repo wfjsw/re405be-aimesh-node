@@ -225,6 +225,12 @@ node       : sends REP_OK (empty); master derives session key, creates record,
 node       : sends REQ_JOIN (15) with identity JSON encrypted with session key
 master     : validates ID/relist, ACK_JOIN, pushes group/mesh keys + config,
              obstatus 5 → device onboards
+
+The JOIN socket is closed after `RSP_JOIN`. The initial RPT therefore uses a
+fresh TCP connection and the mesh session key; a reply of type 19 was observed
+on the RE. On keepalive age expiry, rejoin immediately (about 800 ms) rather
+than adding the ordinary 30-second failure backoff, so the 60-second rejoin
+window is not missed. NAK/connect failures retain their normal backoff.
 ```
 
 `cfg_obstatus`: 1 OFF, 2 Available, 3 REQ, 4 LOCKED, 5 SUCCESS. Timeouts:

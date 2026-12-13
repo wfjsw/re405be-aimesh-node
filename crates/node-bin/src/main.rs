@@ -245,8 +245,10 @@ const FULL_PASS: Duration = Duration::from_secs(30);
 /// still doing the full re-apply pass every 30 s.
 fn spawn_mesh_aps(apc: std::sync::Arc<std::sync::Mutex<wifi::ApCfg>>, wps: bool) {
     if apc.lock().unwrap().ssid.trim().is_empty() {
-        log::info!("mesh APs: no ap_ssid, skip");
-        return;
+        // A wired onboarding can start before RSP_CHK supplies the main SSID.
+        // Do not return here: later Guest pushes need this same loop even when
+        // the main SSID is still unknown.
+        log::info!("mesh APs: waiting for learned SSID");
     }
     let arm_wps = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(wps));
     let watch = ap_watch();
@@ -559,6 +561,14 @@ fn main() {
         match node::sim_notify(&body) {
             Ok(t) => log::info!("simnotify reply type {}", t),
             Err(e) => log::warn!("simnotify failed: {}", e),
+        }
+        return;
+    }
+    if let Some(pos) = argv.iter().position(|a| a == "simcfg") {
+        let body = argv.get(pos + 1).cloned().unwrap_or_default();
+        match node::sim_cfg(&body) {
+            Ok(t) => log::info!("simcfg reply type {}", t),
+            Err(e) => log::warn!("simcfg failed: {}", e),
         }
         return;
     }

@@ -63,7 +63,16 @@ RE address. `br-lan` and the stock APs are untouched.
 
 On startup, the AP loop also scans all existing own VAPs and tears down those
 not in the current config. A restart with a removed Guest no longer leaves its
-old SSID on air.
+old SSID on air. It remains running while the main SSID is still empty, so a
+wired onboarding or a later Guest push does not lose the VAP manager.
+
+A capability-only `RSP_CHK` is not a complete Guest configuration. In particular,
+when `dwb_mode` is empty, the native master emits capabilities but no per-VIF
+`wlX.Y_*` values; the Guest plan must arrive through a configuration notification.
+A local `simcfg` type-19 push with the master's actual `wl0.2`/`wl1.2` values was
+verified on the RE: `ath02`/`ath12` came up on channels 2/48, in `br-vlan501` and
+`br-vlan502`, respectively. This verifies RE application, not that the master has
+already sent that Guest push.
 
 ## Settings parity with the master
 

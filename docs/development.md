@@ -51,6 +51,8 @@ The binary retains small diagnostic commands used during reverse engineering:
 - `bcn <sta>`: request a Beacon Report.
 - `simstamon '<eid2-json>'`: local UDP NBREID loopback using `/tmp/aimesh.simgroup`.
 - `simnotify '<notify-json>'`: local notification loopback using `/tmp/aimesh.simkey`.
+- `simcfg '<notify-19-json>'`: local configuration/Guest push loopback using
+  `/tmp/aimesh.simkey`.
 - `trygkey <master>`: issue `REQ_GREKEY` using `/tmp/aimesh.simkey` and print the returned key.
 - `tryrpt <master> [body]`: probe RPT key handling on a separate connection.
 
