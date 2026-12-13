@@ -1,0 +1,106 @@
+# Mesh front-haul VAPs at runtime (RE405BE)
+
+The node broadcasts the SSID/PSK the master pushes, on **two extra VAPs** — the
+extender's own `ath01`/`ath11` stay untouched and `/etc` is never written.
+Verified 2026-11-15 on the lab RE (Windows client associated, MFP flag set,
+2 ms RTT).
+
+## Why it has to work this way
+
+- `/etc/config/wireless` is an overlay on `/tp_data`; `uci commit` persists and
+  the user wants the overlay clean for this feature. `uci set` without commit
+  only touches `/tmp/.uci`, and `ubus call wifix update|reload` honours it for
+  *existing* sections (SSID switch verified) — but a **new** section never
+  materialises a netdev.
+- The driver refuses plain `iw phy <phy> interface add <name> type ap`:
+  `osif_create_vap_check: VAP ID should be provided when MAC request is enabled`.
+  The VAP ID travels in a QCA vendor command (`CLONEPARAMS`, subcmd 225) sent by
+  `wlanconfig` *before* `NEW_INTERFACE`. So: `wlanconfig` first, then `iw`.
+- `hostapd` here is started as `-g /var/run/hostapd/global` without a conf file
+  and logs nothing (a failing start is a silent `rc=1`). Per-BSS `ADD
+  bss_config=` into wifid's instance returns `FAIL` for our VAPs, so each VAP
+  gets its **own** hostapd with its own ctrl dir `/var/run/aim`.
+
+## Recipe (exactly what `crates/re405be/src/wifi.rs` does)
+
+```sh
+# 1. clone params (exit status lies: it returns 44/255 even on success)
+wlanconfig ath09 create wlandev wifi0 wlanmode ap vapid 6 -cfg80211
+iw phy phy1 interface add ath09 type __ap
+# 2. conf in /tmp, channel copied from the radio so the phy does not retune
+hostapd /tmp/aimesh-ath09.conf &
+```
+
+`vapid` must not collide with an existing BSS of that radio (`ath01` uses 1).
+Check with `/sys/class/net/*/address`: the BSSID is derived from the radio MAC
+plus the VAP ID.
+
+Vapid 6 is the mesh pair and 8 is never usable (it hands out the radio's own
+MAC). The extra parallel SSIDs take the free **7, 5, 4, 3, 2, 1, 0** in that
+order, one VAP per radio each (`ath07`/`ath17` for the first entry), and
+`free_vapid` steps to the next id when one is held. Vapids 14 and 15 returned
+`-22` in the RE405BE probe, so the safe cap is **7 parallel + 1 main = 8 VAPs per
+band**. New slots use `ath02`/`ath12`, `athg01`/`athg11`, `athg00`/`athg10`.
+
+## Multiple Guest APs and independent subnets
+
+`aimesh::push` accepts `vlan_rulelist`. Each enabled record maps its `wl2gset` /
+`wl5gset` VIF bit mask to a VLAN: bit `(vif_index - 1)` selects that VIF. Thus a
+single Guest can have different per-band networks; for example `wl0.2` uses VLAN
+501 and `wl1.2` uses VLAN 502. `vlan_enable=0` is a legacy default key and is not
+used as a blanket disable.
+
+For a parallel VAP with a VLAN, hostapd writes `bridge=br-vlan<ID>`; the RE
+creates `eth1.<ID>` and the bridge, then attaches both the VAP and the tagged
+backhaul. It is an L2 bridge only: the master owns the gateway, DHCP and NAT.
+The `subnet` from the rule is retained for diagnostics, not assigned as another
+RE address. `br-lan` and the stock APs are untouched.
+
+On startup, the AP loop also scans all existing own VAPs and tears down those
+not in the current config. A restart with a removed Guest no longer leaves its
+old SSID on air.
+
+## Settings parity with the master
+
+Sources are the master's nvram keys (`wlX.Y_*`), applied 1:1:
+
+| master (`nvram`) | hostapd |
+|---|---|
+| `wlX.Y_ssid` | `ssid=` |
+| `wlX.Y_wpa_psk` (the onboarding key, `/tp_data/nodepkg/obkey`) | `wpa_passphrase=` |
+| `wlX.Y_auth_mode_x` = `psk2sae` | `wpa_key_mgmt=WPA-PSK SAE` + `ieee80211w=1` + `sae_pwe=2` |
+| `wlX.Y_auth_mode_x` = `sae` | `wpa_key_mgmt=SAE` + `ieee80211w=2` |
+| `wlX.Y_auth_mode_x` = `psk2` | `wpa_key_mgmt=WPA-PSK` |
+| `wlX.Y_crypto` = `aes+gcmp256` | `rsn_pairwise=CCMP GCMP-256` |
+
+Also mirrored: band/mode (`hw_mode=g|a`, 5 GHz additionally needs
+`beacon_int=100` or the BSS never comes up), current radio channel.
+
+**WPS is off** (`wps_state=0`, `ap_setup_locked=1`): the PIN path is the usual
+way in and the mesh VAPs never need it.
+
+## Pitfalls
+
+- A leftover hostapd for the same conf makes the next start fail silently →
+  sweep `/proc/*/cmdline` for `hostapd …/tmp/aimesh-<if>.conf` before starting.
+- Killing *wifid's* hostapd (`-g /var/run/hostapd/global`) takes `ath01`/`ath11`
+  down and nothing respawns it. Restore with
+  `hostapd -g /var/run/hostapd/global -B -P /var/run/hostapd-global.pid`
+  followed by `ubus call wifix reload '{"rname":""}'`; the node's retry loop
+  rebuilds its own VAPs within 30 s.
+- `wifix reload` tears down every netdev whose parent is the reloaded radio,
+  including ours (`qcawificfg80211.sh:2877-2914`) → survivable **only** via the
+  node's watchdog, and it is a ~30 s blind window, not a no-op. The portal
+  2.4G/5G toggle is the milder case: it sets `ath01`/`ath11` `disabled=1` and
+  leaves our netdevs and hostapd pids alone. Only the SSID-switch path is
+  verified; radio-disable is verified for the stock VAPs only
+  (`docs/aimesh-findings-2026-11-15.md` §8).
+
+## Verification used
+
+```sh
+iw dev ath09 info | grep ssid          # the mesh SSID
+hostapd_cli -p/var/run/aim -iath09 all_sta | head -2   # flags … [MFP]
+ls -l /etc/config/wireless             # mtime unchanged
+netsh wlan connect name=<mesh SSID> … ; ping <re>
+```

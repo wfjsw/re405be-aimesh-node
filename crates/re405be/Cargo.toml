@@ -1,0 +1,8 @@
+[package]
+name = "re405be"
+version = "0.1.0"
+edition = "2021"
+description = "TP-Link RE405BE plumbing: runtime front-haul VAPs on top of wlanconfig/hostapd"
+
+[dependencies]
+log = "0.4"
