@@ -91,6 +91,9 @@ const FALLBACK_PSK: &str = "&eC4#^*Mny6vr2R3";
 /// or the NTP push), so losing the text costs nothing. A file from an older
 /// build still carrying the PSK parses too, and stays usable.
 const LAST_KEY_FILE: &str = "/tp_data/nodepkg/last.key";
+/// Persistent WPS-derived onboarding key. The init wrapper uses this path; do
+/// not move it into /etc or mistake the ordinary Wi-Fi password for cfg_obkey.
+const OBKEY_FILE: &str = "/tp_data/nodepkg/obkey";
 /// Advertised LLDP obstatus. 3 is the candidate value a fresh, un-onboarded
 /// node sends — and the only one the master lists in "Add node"; 5 claims an
 /// onboarding. Same numbering the master uses for itself (3 idle, 4 pairing,
@@ -477,18 +480,12 @@ fn handle_ntf(s: &mut TcpStream, sk: &[u8; 32], payload: &[u8], pushed: &mut Opt
         }
     };
     let ntype = v.get("notify_type").and_then(|x| x.as_i64()).unwrap_or(-1);
-    if let Some(obj) = v.as_object() {
-        for (k, val) in obj {
-            if k.ends_with("_wpa_psk") {
-                if let Some(psk) = val.as_str() {
-                    if !psk.is_empty() && pushed.as_deref() != Some(psk) {
-                        // Length only: the value itself is in the log for the
-                        // onboarding psk, which is already printed at "obkey".
-                        info!("REQ_NTF pushed {} = {} chars", k, psk.len());
-                        *pushed = Some(psk.to_string());
-                    }
-                }
-            }
+    if let Some(key) = ntf_obkey(&v) {
+        if pushed.as_deref() != Some(key.as_str()) {
+            // Length only: the value itself is in the log for the onboarding
+            // psk, which is already printed at "obkey".
+            info!("REQ_NTF pushed ob_key = {} chars", key.len());
+            *pushed = Some(key);
         }
     }
     info!("REQ_NTF notify_type {} handled", ntype);
@@ -661,8 +658,9 @@ pub fn do_handshake(
 ) -> Option<TcpStream> {
     // Diagnostics entry (`aimesh-node … force|forcegroup`): always run GROUPID.
     let mut oracle_eof = false;
+    let mut cfg = cfg.clone();
     handshake_with(
-        cfg,
+        &mut cfg,
         disc,
         keys,
         our_mac,
@@ -679,7 +677,7 @@ pub fn do_handshake(
 #[cfg_attr(not(feature = "devlog"), allow(unused_variables, unused_assignments))]
 #[allow(clippy::too_many_arguments)]
 fn handshake_with(
-    cfg: &Config,
+    cfg: &mut Config,
     disc: &Arc<Mutex<Discovery>>,
     keys: &Arc<Mutex<Keys>>,
     our_mac: [u8; 6],
@@ -837,6 +835,7 @@ fn handshake_with(
     // the master just generated: cfg.psk is a snapshot from an earlier pairing
     // and goes stale the moment the master re-locks and hands out a new psk.
     let ws_psk = psk_from_ws();
+    let path_psk = read_obkey_path();
     // Preference: a key the master itself advertises in TLV 8 (it is the
     // value GROUPID is really keyed with, and the only one that is current
     // across a re-pair), then an explicit AIMESH_OBKEY, then the built-in
@@ -853,10 +852,12 @@ fn handshake_with(
         (k, "tlv8")
     } else if let Some(k) = env_obkey.clone() {
         (k, "env")
-    } else if !FALLBACK_PSK.trim().is_empty() {
-        (FALLBACK_PSK.trim().to_string(), "fallback")
     } else if let Some(k) = ws_psk.clone() {
         (k, "wps")
+    } else if let Some(k) = path_psk.clone() {
+        (k, "obkey-file")
+    } else if !FALLBACK_PSK.trim().is_empty() {
+        (FALLBACK_PSK.trim().to_string(), "fallback")
     } else if !advertised_psk.is_empty() {
         match String::from_utf8(hex_decode(&advertised_psk)) {
             Ok(s) if !s.is_empty() => (s, "advertised"),
@@ -933,6 +934,7 @@ fn handshake_with(
         advertised_psk.as_str(),
         last_key.as_str(),
         ws_psk.as_deref().unwrap_or(""),
+        path_psk.as_deref().unwrap_or(""),
     ] {
         if cand.is_empty() {
             continue;
@@ -1118,6 +1120,8 @@ fn handshake_with(
             let k = chosen
                 .clone()
                 .or_else(|| env_obkey.clone())
+                .or_else(|| pushed_psk.clone())
+                .or_else(read_obkey)
                 .or_else(|| {
                     let f = FALLBACK_PSK.trim();
                     if f.is_empty() {
@@ -1153,12 +1157,16 @@ fn handshake_with(
             }
             match groupid_exchange(cfg, our_mac, &obkey_raw) {
                 Some((gid, gkey)) => {
-                    if !gid.is_empty() {
-                        cfg2.cfg_group = gid;
+                    apply_group_credentials(&mut cfg2, &gid, &gkey);
+                    if cfg.psk.is_empty() {
+                        cfg2.psk = used_psk
+                            .clone()
+                            .or_else(|| pushed_psk.clone())
+                            .unwrap_or_else(|| obkey.clone());
                     }
-                    if !gkey.is_empty() {
-                        cfg2.cfg_key = gkey;
-                    }
+                    // Keep the caller's session config on the keys returned by
+                    // GROUPID, not on the salts used at the start of NC.
+                    *cfg = cfg2.clone();
                     info!("GROUPID ok (attempt {})", attempt);
                     // This key is the one the master is actually on; remember
                     // that a pairing happened. Fingerprint only — the key text
@@ -1166,6 +1174,9 @@ fn handshake_with(
                     if let Some(psk) = used_psk.clone().or_else(|| pushed_psk.clone()) {
                         let line = format!("fp={}\n", fp(psk.as_bytes()));
                         let _ = std::fs::write(LAST_KEY_FILE, line);
+                        if advertised_psk.is_empty() || psk != advertised_psk {
+                            persist_obkey(&psk);
+                        }
                     }
                     groupid_ok = true;
                     break;
@@ -1188,6 +1199,12 @@ fn handshake_with(
     }
     if !groupid_ok && !skip_groupid {
         warn!("GROUPID exchange failed, keeping configured keys");
+    }
+    if cfg2.psk.is_empty() {
+        cfg2.psk = used_psk
+            .clone()
+            .or_else(|| pushed_psk.clone())
+            .unwrap_or_else(|| obkey.clone());
     }
     // GROUPID's ACK reply read above already absorbed the master's own 3 s
     // sleep, so only a short settle is left here: JOIN_NOW trims it and a
@@ -1442,7 +1459,7 @@ fn handshake_with(
 /// own connection the way the ONBOARDING report does: the session record is
 /// keyed by source IP, which any fresh connection from us resolves.
 fn fetch_remote_cfg(
-    cfg: &Config,
+    cfg: &mut Config,
     our_mac: &[u8; 6],
     sk: &[u8; 32],
     alt: &[u8; 32],
@@ -1489,6 +1506,9 @@ fn fetch_remote_cfg(
         .to_string();
     let n = text.len();
     info!("RSP_CHK {}", text);
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+        apply_remote_credentials(cfg, &v);
+    }
     keys.lock().unwrap().remote_cfg = Some(text);
     // Answer it like the real RE does (cm_processRSP_CHK): this is the only
     // frame that gets our MAC out of nvram cfg_reoblist, and while it is in
@@ -1550,7 +1570,7 @@ fn fetch_group_key(
     Ok(b.len())
 }
 
-fn fetch_keys(s: &mut TcpStream, cfg: &Config, sk: &[u8; 32], keys: &Arc<Mutex<Keys>>) {
+fn fetch_keys(s: &mut TcpStream, cfg: &mut Config, sk: &[u8; 32], keys: &Arc<Mutex<Keys>>) {
     let ob = onboarding_key(&cfg.psk);
     // REQ_GROUPID (40) is encrypted with the onboarding key, reply ACK_GROUPID (42)
     let body = b"{}";
@@ -1563,10 +1583,13 @@ fn fetch_keys(s: &mut TcpStream, cfg: &Config, sk: &[u8; 32], keys: &Arc<Mutex<K
             if let Some(p) = aes_decrypt(&ob, &r.payload) {
                 info!("groupid reply {}", String::from_utf8_lossy(&p));
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&p) {
-                    if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
+                    let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    let mk = v.get("mesh_key").and_then(|x| x.as_str()).unwrap_or("");
+                    apply_group_credentials(cfg, id, mk);
+                    if !id.is_empty() {
                         keys.lock().unwrap().group_id = Some(id.to_string());
                     }
-                    if let Some(mk) = v.get("mesh_key").and_then(|x| x.as_str()) {
+                    if !mk.is_empty() {
                         keys.lock().unwrap().mesh = Some(mk.to_string());
                     }
                 }
@@ -1615,6 +1638,7 @@ pub fn run_onboarding(
     obstatus: Arc<Mutex<u8>>,
 ) {
     std::thread::spawn(move || {
+        let mut cfg = cfg;
         let our_mac = lldp.mac;
         let mut last_gen = 0u64;
         // The master only advertises obstatus 4 in a sub-second LLDP burst, so
@@ -1694,7 +1718,7 @@ pub fn run_onboarding(
                     );
                     let mut oracle_eof = false;
                     let hs = handshake_with(
-                        &cfg,
+                        &mut cfg,
                         &disc,
                         &keys,
                         our_mac,
@@ -6500,5 +6524,68 @@ rx_bitrate=866.7 MBit/s
         // sorted keys land ascending anyway, so this asserts the order rule
         // holds for the map the builder produces
         assert!(validate_capability26(&v).is_ok());
+    }
+
+    #[test]
+    fn empty_bootstrap_is_valid_and_join_body_does_not_require_ssid() {
+        let mut cfg = test_cfg();
+        cfg.ssid.clear();
+        cfg.psk.clear();
+        let body = String::from_utf8(join_body(&cfg, &WEVENT_MAC, &fake_macs)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(body.trim_end_matches('\0')).unwrap();
+        assert!(value.get("mac").is_some());
+        assert_eq!(cfg.ssid, "");
+        assert_eq!(cfg.psk, "");
+    }
+
+    #[test]
+    fn learned_key_preference_is_wps_then_persistent_then_fallback() {
+        assert_eq!(
+            preferred_obkey(Some("wps".into()), Some("file".into())).as_deref(),
+            Some("wps")
+        );
+        assert_eq!(
+            preferred_obkey(None, Some("file".into())).as_deref(),
+            Some("file")
+        );
+        assert_eq!(
+            preferred_obkey(None, None).as_deref(),
+            Some(FALLBACK_PSK.trim())
+        );
+    }
+
+    #[test]
+    fn ntf_explicit_ob_key_beats_the_legacy_wpa_field() {
+        let v = serde_json::json!({"ob_key": "new-key", "wl0.1_wpa_psk": "old-key"});
+        assert_eq!(ntf_obkey(&v).as_deref(), Some("new-key"));
+        assert_eq!(
+            ntf_obkey(&serde_json::json!({"wl0.1_wpa_psk": "old-key"})).as_deref(),
+            Some("old-key")
+        );
+    }
+
+    #[test]
+    fn groupid_replaces_salts_and_empty_vap_credentials_are_learned() {
+        let mut cfg = test_cfg();
+        apply_group_credentials(&mut cfg, "new-group", "new-mesh-key");
+        assert_eq!(cfg.cfg_group, "new-group");
+        assert_eq!(cfg.cfg_key, "new-mesh-key");
+        cfg.ssid.clear();
+        cfg.psk.clear();
+        apply_remote_credentials(
+            &mut cfg,
+            &serde_json::json!({
+                "wl0.1_ssid": "learned-vap",
+                "wl0.1_wpa_psk": "learned-vap-key"
+            }),
+        );
+        assert_eq!(cfg.ssid, "learned-vap");
+        assert_eq!(cfg.psk, "learned-vap-key");
+        apply_remote_credentials(
+            &mut cfg,
+            &serde_json::json!({"wl0.1_ssid": "other", "wl0.1_wpa_psk": "other-key"}),
+        );
+        assert_eq!(cfg.ssid, "learned-vap");
+        assert_eq!(cfg.psk, "learned-vap-key");
     }
 }
