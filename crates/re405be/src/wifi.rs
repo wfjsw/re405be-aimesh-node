@@ -373,6 +373,246 @@ fn run(prog: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+fn supplicant_args(ifname: &str) -> Vec<&str> {
+    vec![
+        "-B",
+        "-i",
+        ifname,
+        "-c",
+        BACKHAUL_CONF,
+        "-D",
+        "nl80211",
+        "-f",
+        BACKHAUL_LOG,
+    ]
+}
+
+fn wpa_cli_args<'a>(ifname: &'a str, command: &'a str) -> Vec<&'a str> {
+    vec!["-p", BACKHAUL_CTRL, "-i", ifname, command]
+}
+
+fn supplicant_config(credentials: Option<(&str, &str)>) -> String {
+    let mut config =
+        String::from("ctrl_interface=/tmp/wsctl\nctrl_interface_group=0\nupdate_config=1\n");
+    if let Some((ssid, psk)) = credentials {
+        config.push_str("\nnetwork={\n");
+        config.push_str(&format!("    ssid=\"{}\"\n", escape_supplicant(ssid)));
+        if psk.len() == 64 && psk.chars().all(|c| c.is_ascii_hexdigit()) {
+            config.push_str(&format!("    psk={}\n", psk));
+        } else {
+            config.push_str(&format!("    psk=\"{}\"\n", escape_supplicant(psk)));
+        }
+        config.push_str("}\n");
+    }
+    config
+}
+
+fn ensure_supplicant_options(config: &str) -> String {
+    let mut result = String::new();
+    let mut has_ctrl = false;
+    let mut has_update = false;
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("ctrl_interface=") {
+            if !has_ctrl {
+                result.push_str("ctrl_interface=/tmp/wsctl\n");
+                has_ctrl = true;
+            }
+        } else if trimmed.starts_with("update_config=") {
+            if !has_update {
+                result.push_str("update_config=1\n");
+                has_update = true;
+            }
+        } else {
+            result.push_str(line);
+            result.push('\n');
+        }
+    }
+    if !has_ctrl {
+        result.insert_str(0, "ctrl_interface=/tmp/wsctl\n");
+    }
+    if !has_update {
+        result.push_str("update_config=1\n");
+    }
+    result
+}
+
+fn escape_supplicant(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+fn cmdline_has_supplicant(cmdline: &[u8], ifname: &str) -> bool {
+    let mut args = cmdline.split(|b| *b == 0).filter(|arg| !arg.is_empty());
+    let Some(program) = args.next() else {
+        return false;
+    };
+    let program = String::from_utf8_lossy(program);
+    if program != "wpa_supplicant" && !program.ends_with("/wpa_supplicant") {
+        return false;
+    }
+    while let Some(arg) = args.next() {
+        if arg == b"-i" {
+            if args.next() == Some(ifname.as_bytes()) {
+                return true;
+            }
+        } else if arg.strip_prefix(b"-i") == Some(ifname.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn supplicant_running(ifname: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        std::fs::read(entry.path().join("cmdline"))
+            .map(|cmdline| cmdline_has_supplicant(&cmdline, ifname))
+            .unwrap_or(false)
+    })
+}
+
+fn read_optional(path: &str) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(config) => Ok(Some(config)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("read {path}: {error}")),
+    }
+}
+
+fn run_command(prog: &str, args: &[&str]) -> Result<(), String> {
+    let output = Command::new(prog)
+        .args(args)
+        .env("PATH", PATH)
+        .output()
+        .map_err(|error| format!("run {prog}: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() && !stdout.trim().starts_with("FAIL") {
+        return Ok(());
+    }
+    Err(format!(
+        "{prog} {} failed ({}): {}{}",
+        args.join(" "),
+        output.status,
+        stdout.trim(),
+        if stderr.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", stderr.trim())
+        }
+    ))
+}
+
+fn run_wpa_cli(ifname: &str, command: &str) -> Result<(), String> {
+    run_command("/usr/sbin/wpa_cli", &wpa_cli_args(ifname, command))
+}
+
+/// Prepare the Ethernet or Wi-Fi backhaul without changing the vendor config.
+///
+/// Wireless credentials are optional: with no SSID/PSK, the existing
+/// `wpa_supplicant` is reused and WPS push-button onboarding is started. The
+/// learned network is written by `update_config=1` to `/tmp/ws.conf`, which is
+/// also the source used by the protocol's obkey reader.
+pub fn prepare_backhaul(
+    mode: &str,
+    ifname: &str,
+    ssid: Option<&str>,
+    psk: Option<&str>,
+) -> Result<(), String> {
+    match mode {
+        "wired" => return Ok(()),
+        "wireless" => {}
+        _ => {
+            return Err(format!(
+                "invalid backhaul mode {mode:?}; expected wired or wireless"
+            ))
+        }
+    }
+    if ifname.is_empty() {
+        return Err("wireless backhaul interface must not be empty".to_string());
+    }
+    let credentials = match (
+        ssid.filter(|s| !s.is_empty()),
+        psk.filter(|p| !p.is_empty()),
+    ) {
+        (Some(ssid), Some(psk)) => Some((ssid, psk)),
+        (None, None) => None,
+        _ => {
+            return Err(
+                "wireless backhaul needs both non-empty ssid and psk, or neither for WPS"
+                    .to_string(),
+            )
+        }
+    };
+
+    let was_running = supplicant_running(ifname);
+    let config = if credentials.is_some() {
+        supplicant_config(credentials)
+    } else {
+        let existing = read_optional(BACKHAUL_CONF)?
+            .or(read_optional(BACKHAUL_PERSISTENT_CONF)?)
+            .unwrap_or_default();
+        ensure_supplicant_options(&existing)
+    };
+    std::fs::write(BACKHAUL_CONF, config)
+        .map_err(|error| format!("write {BACKHAUL_CONF}: {error}"))?;
+    if !was_running {
+        run_command("/usr/sbin/wpa_supplicant", &supplicant_args(ifname))?;
+        let mut ready = false;
+        let mut last_error = String::new();
+        for _ in 0..10 {
+            match run_wpa_cli(ifname, "ping") {
+                Ok(()) => {
+                    ready = true;
+                    break;
+                }
+                Err(error) => {
+                    last_error = error;
+                    sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        if !ready {
+            return Err(format!("wpa_supplicant did not become ready: {last_error}"));
+        }
+    } else if let Err(error) = run_wpa_cli(ifname, "reconfigure") {
+        // The RE's stock supplicant may return FAIL for reconfigure while
+        // remaining fully usable for WPS and save_config.
+        warn!("{ifname}: wpa_supplicant reconfigure failed ({error}); continuing");
+    }
+
+    if credentials.is_none() {
+        run_wpa_cli(ifname, "wps_pbc")?;
+    }
+    if let Err(error) = run_wpa_cli(ifname, "save_config") {
+        // This RE also returns FAIL for save_config with update_config=1;
+        // keep the on-disk copy as the durable source of the learned PSK.
+        warn!("{ifname}: wpa_supplicant save_config failed ({error}); using /tmp/ws.conf");
+    }
+    std::fs::create_dir_all("/tp_data/nodepkg")
+        .map_err(|error| format!("create /tp_data/nodepkg: {error}"))?;
+    std::fs::copy(BACKHAUL_CONF, BACKHAUL_PERSISTENT_CONF)
+        .map_err(|error| format!("persist {BACKHAUL_PERSISTENT_CONF}: {error}"))?;
+    Ok(())
+}
+
 /// Minimum spacing between two `wlanconfig` runs. The clone-params message is
 /// dropped when another run came in up to ~2 s before it — the run then prints
 /// "Error received: -1 / Could not send NL command" and rc 255, and nothing is
@@ -1790,6 +2030,82 @@ pub fn vap_create_plan(ap: &Ap) -> Vec<BuildStep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wired_backhaul_needs_no_credentials() {
+        assert_eq!(prepare_backhaul("wired", "", None, None), Ok(()));
+    }
+
+    #[test]
+    fn backhaul_mode_is_validated() {
+        assert!(prepare_backhaul("invalid", "ath0", None, None)
+            .unwrap_err()
+            .contains("wired or wireless"));
+        assert!(prepare_backhaul("wireless", "ath0", Some("mesh"), None)
+            .unwrap_err()
+            .contains("both"));
+    }
+
+    #[test]
+    fn supplicant_config_supports_credentials_and_escapes() {
+        let config = supplicant_config(Some(("a\"b\\c", "password")));
+        assert!(config.contains("ctrl_interface=/tmp/wsctl"));
+        assert!(config.contains("update_config=1"));
+        assert!(config.contains("ssid=\"a\\\"b\\\\c\""));
+        assert!(config.contains("psk=\"password\""));
+        let raw = supplicant_config(Some(("mesh", &"a".repeat(64))));
+        assert!(raw.contains(&format!("psk={}", "a".repeat(64))));
+    }
+
+    #[test]
+    fn existing_supplicant_config_is_preserved() {
+        let config = ensure_supplicant_options(
+            "ctrl_interface=/var/run/wpa_supplicant\nupdate_config=0\n\nnetwork={\nssid=\"mesh\"\n}\n",
+        );
+        assert!(config.contains("ctrl_interface=/tmp/wsctl"));
+        assert!(config.contains("update_config=1"));
+        assert!(config.contains("network={\nssid=\"mesh\"\n}"));
+        assert!(!config.contains("update_config=0"));
+    }
+
+    #[test]
+    fn supplicant_commands_use_the_interface_and_control_path() {
+        assert_eq!(
+            supplicant_args("ath0"),
+            vec![
+                "-B",
+                "-i",
+                "ath0",
+                "-c",
+                "/tmp/ws.conf",
+                "-D",
+                "nl80211",
+                "-f",
+                "/tmp/wps.log",
+            ]
+        );
+        assert_eq!(
+            wpa_cli_args("ath0", "wps_pbc"),
+            vec!["-p", "/tmp/wsctl", "-i", "ath0", "wps_pbc"]
+        );
+    }
+
+    #[test]
+    fn supplicant_process_detection_matches_only_the_interface() {
+        assert!(cmdline_has_supplicant(
+            b"/usr/sbin/wpa_supplicant\0-B\0-i\0ath0\0-c\0/tmp/ws.conf\0",
+            "ath0"
+        ));
+        assert!(cmdline_has_supplicant(
+            b"wpa_supplicant\0-B\0-iath1\0",
+            "ath1"
+        ));
+        assert!(!cmdline_has_supplicant(
+            b"/usr/sbin/wpa_supplicant\0-B\0-i\0ath1\0",
+            "ath0"
+        ));
+        assert!(!cmdline_has_supplicant(b"hostapd\0-i\0ath0\0", "ath0"));
+    }
 
     const RADIO0: &str = "02:00:00:00:00:10";
     const RADIO1: &str = "02:00:00:00:00:20";
