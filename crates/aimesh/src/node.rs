@@ -455,6 +455,64 @@ fn psk_from_ws() -> Option<String> {
     None
 }
 
+/// Read the persistent ob_vif key, not the ordinary SSID password. The WPS
+/// supplicant is preferred over this file because it can be refreshed during a
+/// pairing; the file is read again on every attempt so that a later write is
+/// visible without a restart.
+fn read_obkey_path() -> Option<String> {
+    let raw = std::fs::read_to_string(OBKEY_FILE).ok()?;
+    let key = raw.trim_end_matches('\0').trim();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key.to_string())
+    }
+}
+
+/// The learned source order is WPS, persistent obkey, then the known fallback.
+/// The fallback is deliberately only a fallback: it is not an ordinary Wi-Fi
+/// password and must not be replaced by one from RSP_CHK.
+fn preferred_obkey(wps: Option<String>, persisted: Option<String>) -> Option<String> {
+    wps.or(persisted).or_else(|| {
+        let fallback = FALLBACK_PSK.trim();
+        if fallback.is_empty() {
+            None
+        } else {
+            Some(fallback.to_string())
+        }
+    })
+}
+
+fn read_obkey() -> Option<String> {
+    preferred_obkey(psk_from_ws(), read_obkey_path())
+}
+
+fn persist_obkey(key: &str) {
+    if key.is_empty() {
+        return;
+    }
+    if let Err(e) = std::fs::write(OBKEY_FILE, format!("{key}\n")) {
+        warn!("persist {}: {}", OBKEY_FILE, e);
+    }
+}
+/// NTF's explicit ob_key is the onboarding key. Older firmware also sends the
+/// same value in a wl*_wpa_psk field, so retain that as a fallback.
+fn ntf_obkey(v: &serde_json::Value) -> Option<String> {
+    let obj = v.as_object()?;
+    if let Some(key) = obj
+        .get("ob_key")
+        .and_then(|x| x.as_str())
+        .filter(|k| !k.is_empty())
+    {
+        return Some(key.to_string());
+    }
+    obj.iter()
+        .filter(|(k, _)| k.ends_with("_wpa_psk"))
+        .filter_map(|(_, value)| value.as_str())
+        .find(|key| !key.is_empty())
+        .map(str::to_string)
+}
+
 /// Handle a REQ_NTF (type 13). The master pushes nvram pairs this way while
 /// onboarding (notify_type 23 = cm_handleFeedback) including wlX.Y_wpa_psk —
 /// the onboarding vif PSK that GROUPID needs. Every NTF is answered with
@@ -567,6 +625,48 @@ fn band_traffic(iface: &str) -> u64 {
 /// carries the per-band MAC report and makes the master run
 /// cm_updateOnboardingSuccess(), which fills cfg_relist/cfg_recount. Without
 /// it the JOIN is NAKed with "RE count is zero".
+fn apply_group_credentials(cfg: &mut Config, id: &str, mesh_key: &str) {
+    if !id.is_empty() {
+        cfg.cfg_group = id.to_string();
+    }
+    if !mesh_key.is_empty() {
+        cfg.cfg_key = mesh_key.to_string();
+    }
+}
+
+/// RSP_CHK describes the mesh VAP, not necessarily the local JSON. Learn only
+/// missing values so an explicitly configured backhaul is not overwritten.
+fn apply_remote_credentials(cfg: &mut Config, v: &serde_json::Value) {
+    if cfg.ssid.is_empty() {
+        for key in ["wl0.1_ssid", "wl1.1_ssid", "wl0_ssid", "wl1_ssid"] {
+            if let Some(ssid) = v
+                .get(key)
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                cfg.ssid = ssid.to_string();
+                break;
+            }
+        }
+    }
+    if cfg.psk.is_empty() {
+        for key in [
+            "wl0.1_wpa_psk",
+            "wl1.1_wpa_psk",
+            "wl0_wpa_psk",
+            "wl1_wpa_psk",
+        ] {
+            if let Some(psk) = v
+                .get(key)
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                cfg.psk = psk.to_string();
+                break;
+            }
+        }
+    }
+}
 fn groupid_exchange(cfg: &Config, our_mac: [u8; 6], obkey: &[u8; 32]) -> Option<(String, String)> {
     // A GROUPID NAK makes the master close the connection, so every attempt gets
     // its own socket; the session itself is keyed by MAC (cm_getClientMac
