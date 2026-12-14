@@ -1351,6 +1351,8 @@ fn handshake_with(
     let _ = std::fs::write("/tmp/aimesh.simkey", hex_encode(&sk_mesh));
 
     let plain = join_body(&cfg2, &our_mac, &iface_mac);
+    let join_mac = mac_string(&our_mac);
+    info!("JOIN mac={:?} len={}", join_mac, join_mac.len());
     info!(
         "JOIN plaintext len {} raw={:?}",
         plain.len(),
@@ -1974,7 +1976,7 @@ pub fn run_onboarding(
                 }
             }
             let delay = if retry && retry_fast {
-                // reJoinMaxTime is 60 s; do not add the ordinary 30 s steady
+                // reJoinMaxTime is 60 s; do not add the ordinary 35 s steady
                 // failure backoff to the ~48 s keepalive age.
                 800
             } else if retry {
@@ -2059,7 +2061,7 @@ fn enter_candidate(
 /// moment, so poll fast (6 s, drifting to 10 s while nothing answers) — the
 /// node has to be caught inside that window. A joined node that keeps failing
 /// is either In a live window (retry fast, 10 s on an oracle EOF, else
-/// AIMESH_RETRY_MS) or in steady state: 30 s and x1.6 per consecutive
+/// AIMESH_RETRY_MS) or in steady state: 35 s and x1.6 per consecutive
 /// failure, capped at 90 s so a closed window is not hammered.
 /// `suspected` (one oracle EOF on a joined node) is the in-between: a removal
 /// is possible, so confirm the second EOF in 15 s instead of sitting out the
@@ -2072,7 +2074,7 @@ fn retry_delay_ms(oracle_eof: bool, obstatus_now: u8, suspected: bool, streak: u
     const SUSPECT_MS: u64 = 15_000;
     const CANDIDATE_MS: u64 = 6_000;
     const CANDIDATE_CAP_MS: u64 = 10_000;
-    const STEADY_MS: f64 = 30_000.0;
+    const STEADY_MS: f64 = 35_000.0;
     if obstatus_now == 4 {
         if oracle_eof {
             return LIVE_MS;
@@ -5601,15 +5603,15 @@ mod tests {
         assert_eq!(retry_delay_ms(true, 4, false, 5), 10_000);
         // Live window, failure that is not an EOF: the plain retry interval.
         assert_eq!(retry_delay_ms(false, 4, false, 0), 12_000);
-        // Steady state starts at 30 s ...
-        assert_eq!(retry_delay_ms(false, 5, false, 0), 30_000);
+        // Steady state starts at 35 s ...
+        assert_eq!(retry_delay_ms(false, 5, false, 0), 35_000);
         // ... escalates x1.6 per streak ...
-        assert_eq!(retry_delay_ms(false, 5, false, 1), 48_000);
+        assert_eq!(retry_delay_ms(false, 5, false, 1), 56_000);
         // ... and caps at 90 s.
         assert_eq!(retry_delay_ms(false, 5, false, 3), 90_000);
         assert_eq!(retry_delay_ms(false, 5, false, 99), 90_000);
         // The steady ladder ignores the window value (obst 5 is not a window).
-        assert_eq!(retry_delay_ms(true, 5, false, 0), 30_000);
+        assert_eq!(retry_delay_ms(true, 5, false, 0), 35_000);
     }
 
     const WEVENT_MAC: [u8; 6] = [0xa8, 0x29, 0x48, 0x94, 0x40, 0x7c];
@@ -6162,7 +6164,7 @@ rx_bitrate=866.7 MBit/s
 
     #[test]
     fn joined_steady_state_still_backs_off() {
-        assert_eq!(retry_delay_ms(false, OBSTATUS_JOINED, false, 0), 30_000);
+        assert_eq!(retry_delay_ms(false, OBSTATUS_JOINED, false, 0), 35_000);
         assert_eq!(retry_delay_ms(false, OBSTATUS_JOINED, false, 6), 90_000);
         // One EOF shortens the wait but stays well above candidate speed.
         assert_eq!(retry_delay_ms(true, OBSTATUS_JOINED, true, 1), 15_000);
