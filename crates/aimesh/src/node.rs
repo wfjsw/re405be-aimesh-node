@@ -31,9 +31,9 @@ pub struct Config {
     pub ap_auth: String,
     pub ap_crypto: String,
     /// How many parallel SSIDs (extra VAP pairs beside the mesh pair) this node
-    /// is configured to run, already capped at the vapid slots. Only capability
-    /// 26 depends on it: the master's band cards get one vif per slot. 0 keeps
-    /// the single reserved placeholder so the page still sees two bands.
+    /// can run, already capped at the vapid slots. Only capability 26 depends on
+    /// it: the master's band cards get one vif per supported slot. 0 keeps the
+    /// single reserved placeholder so the page still sees two bands.
     pub parallel_slots: usize,
     pub cfg_key: String,
     pub cfg_group: String,

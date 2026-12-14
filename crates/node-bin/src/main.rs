@@ -678,8 +678,9 @@ fn main() {
         wevent_join: fc.wevent_join,
         clientlist: fc.clientlist,
         steer_reply: fc.steer_reply,
-        // capability 26 describes one vif per parallel slot
-        parallel_slots: parallel_aps.len().min(wifi::MAX_PARALLEL),
+        // Capability 26 is a hardware limit, not the current Guest config.
+        // parallel_aps may be empty while the master still has Guests to push.
+        parallel_slots: wifi::MAX_PARALLEL,
     };
     let group = group_from_hex(&cfg.cfg_group).unwrap_or_else(|| {
         let mut g = [0u8; 16];

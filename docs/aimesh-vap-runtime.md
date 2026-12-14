@@ -66,9 +66,12 @@ not in the current config. A restart with a removed Guest no longer leaves its
 old SSID on air. It remains running while the main SSID is still empty, so a
 wired onboarding or a later Guest push does not lose the VAP manager.
 
-A capability-only `RSP_CHK` is not a complete Guest configuration. In particular,
-when `dwb_mode` is empty, the native master emits capabilities but no per-VIF
-`wlX.Y_*` values; the Guest plan must arrive through a configuration notification.
+A capability-only `RSP_CHK` is not a complete Guest configuration. Its size also
+depends on the JOIN capability: the node must advertise all supported VAP slots,
+not only the current `parallel_aps` entries. An empty `dwb_mode` affects the
+separate dedicated-backhaul parameter block; it is not by itself proof that
+Guest VIFs are absent. The Guest plan must arrive through a configuration
+notification.
 A local `simcfg` type-19 push with the master's actual `wl0.2`/`wl1.2` values was
 verified on the RE: `ath02`/`ath12` came up on channels 2/48, in `br-vlan501` and
 `br-vlan502`, respectively. This verifies RE application, not that the master has
