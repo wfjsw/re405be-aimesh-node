@@ -6,7 +6,20 @@ CFG=/tp_data/nodepkg/aimesh-br.json
 RUNTIME_CFG=/tmp/aimesh-br.json
 WRAPPER_PID=/var/run/aimesh-node-wrapper.pid
 NODE_PID=/var/run/aimesh-node.pid
+LOGWATCH_PID=/var/run/aimesh-node-logwatch.pid
 LOG=/tmp/node.log
+LOG_MAX=1048576
+LOG_KEEP=262144
+
+trim_log() {
+    [ -f "$LOG" ] || return 0
+    size=$(wc -c < "$LOG")
+    [ "$size" -gt "$LOG_MAX" ] || return 0
+    # Truncate the current inode, not mv: the node keeps its append descriptor.
+    tail -c "$LOG_KEEP" "$LOG" > "$LOG.trim"
+    cat "$LOG.trim" > "$LOG"
+    rm -f "$LOG.trim"
+}
 
 log() {
     echo "S97aimesh: $*" > /dev/kmsg 2>/dev/null
@@ -31,9 +44,11 @@ start() {
     # Preserve deliberate runtime edits, but boot from persistent storage when
     # /tmp was wiped. deploy.sh refreshes both copies on every deployment.
     [ -f "$RUNTIME_CFG" ] || cp "$CFG" "$RUNTIME_CFG"
+    trim_log
     log "starting node"
     (
         while :; do
+            trim_log
             AIMESH_FAST="${AIMESH_FAST:-1}" \
             AIMESH_GROUPID_MAX="${AIMESH_GROUPID_MAX:-8}" \
                 "$BIN" "$RUNTIME_CFG" >> "$LOG" 2>&1 &
@@ -44,6 +59,13 @@ start() {
         done
     ) &
     echo $! > "$WRAPPER_PID"
+    (
+        while :; do
+            sleep 60
+            trim_log
+        done
+    ) &
+    echo $! > "$LOGWATCH_PID"
     echo "started"
 }
 
@@ -53,6 +75,9 @@ stop() {
     fi
     if [ -f "$WRAPPER_PID" ]; then
         kill "$(cat "$WRAPPER_PID")" 2>/dev/null || true
+    fi
+    if [ -f "$LOGWATCH_PID" ]; then
+        kill "$(cat "$LOGWATCH_PID")" 2>/dev/null || true
     fi
     # Legacy wrappers did not record their PID. Match only this project's
     # binary and its hostapd_cli clients, never stock hostapd processes.
@@ -65,7 +90,7 @@ stop() {
     for p in $(ps | awk '/[h]ostapd_cli .*\/var\/run\/aim/ {print $1}'); do
         kill "$p" 2>/dev/null || true
     done
-    rm -f "$NODE_PID" "$WRAPPER_PID"
+    rm -f "$NODE_PID" "$WRAPPER_PID" "$LOGWATCH_PID"
     # The old node can still hold TCP/UDP 7788 until its process exits.
     sleep 1
     echo "stopped"
