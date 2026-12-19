@@ -79,10 +79,10 @@ stop() {
     if [ -f "$LOGWATCH_PID" ]; then
         kill "$(cat "$LOGWATCH_PID")" 2>/dev/null || true
     fi
-    # Legacy wrappers did not record their PID. Match only this project's
-    # binary and its hostapd_cli clients, never stock hostapd processes.
-    for p in $(ps | awk '/[S]97aimesh/ {print $1}'); do
-        [ "$p" = "$$" ] || kill "$p" 2>/dev/null || true
+    # Legacy wrappers did not record their PID. Match BusyBox's wrapper thread
+    # name, not the plink/ssh caller's `ash -c ...S97aimesh restart` line.
+    for p in $(ps | awk '/[{]S97aimesh[}]/ {print $1}'); do
+        [ "$p" = "$$" ] || [ "$p" = "$PPID" ] || kill "$p" 2>/dev/null || true
     done
     for p in $(ps | awk '/[n]odepkg\/aimesh-node/ {print $1}'); do
         kill "$p" 2>/dev/null || true
