@@ -872,6 +872,16 @@ mod tests {
     }
 
     #[test]
+    fn br_lan_is_preferred_over_guest_bridges() {
+        let bridges = vec!["br-vlan501".to_string(), "br-lan".to_string()];
+        assert_eq!(super::choose_bridge(&bridges).as_deref(), Some("br-lan"));
+        assert_eq!(
+            super::choose_bridge(&bridges[..1]).as_deref(),
+            Some("br-vlan501")
+        );
+    }
+
+    #[test]
     fn parallel_array_loads_and_keeps_its_order() {
         let cfg: FileConfig = serde_json::from_str(
             r#"{"ssid":"m","psk":"p","parallel_aps":[

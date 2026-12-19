@@ -511,6 +511,13 @@ fn apply_kv(key: &str, v: &Value, group: &str, cfg: &mut PushCfg) {
     }
 
     // per-vif: "<prefix>_<field>", prefix either from the group or inline.
+    if let Some((n, field)) = key.strip_prefix("apg").and_then(|r| r.split_once('_')) {
+        if let Ok(n) = n.parse::<u32>() {
+            cfg.apgs.entry(n).or_default().field(field, v);
+        }
+        return;
+    }
+
     let (vif, field) = match key.split_once('_') {
         Some((vif, field)) if is_vif(vif) => (vif.to_string(), field.to_string()),
         _ if !group.is_empty() => (group.to_string(), key.to_string()),
@@ -675,6 +682,25 @@ fn band_of<'a>(radio: &str, radios: &'a [RadioMap]) -> Option<(Band, &'a RadioMa
         .map(|r| (r.band, r))
 }
 
+fn apg_band_mask(p: &ApgParams, my_mac: Option<&str>) -> Option<u32> {
+    let Some(list) = p.dut_list.as_deref() else {
+        return Some(3);
+    };
+    let mut mask = 0;
+    for record in list.split('<').filter(|s| !s.is_empty()) {
+        let Some((mac, bands)) = record.split_once('>') else {
+            continue;
+        };
+        let Some(bands) = bands.trim_end_matches('>').trim().parse::<u32>().ok() else {
+            continue;
+        };
+        if my_mac.is_none_or(|m| mac.trim().eq_ignore_ascii_case(m)) {
+            mask |= bands;
+        }
+    }
+    (mask != 0).then_some(mask)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ApgSecurity {
     band_mask: u32,
@@ -762,6 +788,61 @@ pub fn desired_aps_with_mac(
     let mut slot_of: BTreeMap<u32, usize> = BTreeMap::new();
     let mut used: Vec<usize> = Vec::new();
 
+    for (n, p) in &cfg.apgs {
+        let ssid = p.ssid.clone().unwrap_or_default();
+        if ssid.is_empty() || p.disabled == Some(true) {
+            continue;
+        }
+        let Some(mask) = apg_band_mask(p, my_mac) else {
+            continue;
+        };
+        let slot = alloc_slot(*n, &mut used)
+            .ok_or_else(|| format!("apg{n}: more than {MAX_PARALLEL} parallel SSIDs"))?;
+        let security = apg_security(
+            p.security.as_deref().unwrap_or("open"),
+            p.psk.as_deref().unwrap_or(""),
+        );
+        for map in radios {
+            let band = map.band;
+            let radio_mask = apg_radio_mask(band);
+            if mask & radio_mask == 0 {
+                continue;
+            }
+            let Some(security) = security
+                .iter()
+                .find(|security| radio_mask & !security.band_mask == 0)
+            else {
+                continue;
+            };
+            if security.auth != AuthMode::Open
+                && security.auth != AuthMode::Owe
+                && security.psk.is_empty()
+            {
+                return Err(format!("apg{n}: {:?} has no PSK", security.auth));
+            }
+            let Some(ifname) = map.slots.get(slot).cloned() else {
+                return Err(format!("apg{n}: no VAP name for slot {slot}"));
+            };
+            out.push(DesiredBss {
+                ifname,
+                master_vif: format!("apg{n}"),
+                ssid: ssid.clone(),
+                auth: security.auth.clone(),
+                crypto: security.crypto,
+                pmf: if security.auth == AuthMode::Owe {
+                    Pmf::Required
+                } else {
+                    Pmf::Optional
+                },
+                network: None,
+                psk: security.psk.clone(),
+                band,
+                mld: None,
+                hidden: p.hide_ssid.unwrap_or(false),
+                enabled: true,
+            });
+        }
+    }
     for (vif, p) in &cfg.vifs {
         let Some((radio, idx)) = vif_parts(vif) else {
             continue;
@@ -1095,6 +1176,135 @@ mod tests {
         assert_eq!(g[2].idx, 2);
         assert!(parse_mlo_rl("garbage").is_empty());
         assert!(parse_mlo_rl("<x>2>a").is_empty());
+    }
+
+    #[test]
+    fn apg_profiles_are_generic_and_use_dut_bands() {
+        let c = parse_push(concat!(
+            "{\"apg1_ssid\":\"APG-One\",",
+            "\"apg1_security\":\"<3>pskpsk2>aes>TESTPSK-apg>3<16>sae>aes>TESTPSK-apg>3\",",
+            "\"apg1_disabled\":0,\"apg1_dut_list\":\"<A8:29:48:94:40:7C>3>\",",
+            "\"apg2_ssid\":\"Empower0272\",",
+            "\"apg2_security\":\"<3>open>aes>>4<16>owe>aes>>4\",",
+            "\"apg2_disabled\":0,\"apg2_hide_ssid\":0,",
+            "\"apg2_dut_list\":\"<A8:29:48:94:40:7C>3>\",",
+            "\"apg12_ssid\":\"Disabled\",\"apg12_disabled\":1}"
+        ))
+        .expect("parse");
+        assert_eq!(c.apgs.len(), 3);
+        assert_eq!(
+            apg_band_mask(&c.apgs[&1], Some("a8:29:48:94:40:7c")),
+            Some(3)
+        );
+        assert_eq!(
+            apg_band_mask(&c.apgs[&2], Some("a8:29:48:94:40:7c")),
+            Some(3)
+        );
+        let aps = desired_aps_with_mac(&c, &radios(), Some("a8:29:48:94:40:7c")).expect("APG plan");
+        assert_eq!(aps.len(), 4);
+        assert!(aps.iter().any(|b| {
+            b.master_vif == "apg1"
+                && b.ssid == "APG-One"
+                && b.auth == AuthMode::WpaWpa2Psk
+                && b.psk == "TESTPSK-apg"
+                && b.band == Band::B2g
+        }));
+        assert!(aps.iter().any(|b| {
+            b.master_vif == "apg2"
+                && b.ssid == "Empower0272"
+                && b.auth == AuthMode::Open
+                && b.ifname == "t2e"
+        }));
+        assert!(aps
+            .iter()
+            .any(|b| b.master_vif == "apg2" && b.ifname == "t5e"));
+        assert!(
+            desired_aps_with_mac(&c, &radios(), Some("11:22:33:44:55:66"))
+                .expect("other DUT")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn apg_selects_security_by_band_and_slot_exhaustion_is_an_error() {
+        let c = parse_push(concat!(
+            "{\"apg2_ssid\":\"Empower0272\",",
+            "\"apg2_security\":\"<3>open>aes>>4<16>owe>aes>>4\",",
+            "\"apg2_dut_list\":\"<A8:29:48:94:40:7C>19>\"}"
+        ))
+        .expect("parse");
+        let radio6 = RadioMap {
+            master: "wl2".into(),
+            band: Band::B6g,
+            slots: ["t6a", "t6b", "t6c", "t6d", "t6e", "t6f", "t6g"]
+                .map(String::from)
+                .to_vec(),
+        };
+        let aps = desired_aps_with_mac(&c, &[radio6], Some("a8:29:48:94:40:7c")).expect("6G plan");
+        assert_eq!(aps.len(), 1);
+        assert_eq!(aps[0].auth, AuthMode::Owe);
+        assert_eq!(aps[0].ifname, "t6e");
+
+        let mut c = PushCfg::default();
+        for n in 0..7 {
+            c.apgs.insert(
+                n,
+                ApgParams {
+                    ssid: Some(format!("Guest{n}")),
+                    security: Some("open".into()),
+                    ..ApgParams::default()
+                },
+            );
+        }
+        let aps = desired_aps_with_mac(&c, &radios(), None).expect("seven APG profiles");
+        assert_eq!(aps.len(), 14);
+        c.apgs.insert(
+            8,
+            ApgParams {
+                ssid: Some("Guest8".into()),
+                security: Some("open".into()),
+                ..ApgParams::default()
+            },
+        );
+        assert!(desired_aps_with_mac(&c, &radios(), None)
+            .expect_err("eighth APG profile")
+            .contains("more than 7"));
+    }
+
+    #[test]
+    fn apg_and_wl_use_independent_slots() {
+        let c = parse_push(&format!(
+            "{},\"apg2_ssid\":\"Empower0272\",\"apg2_security\":\"open\",\
+             \"apg2_disabled\":0,\"apg2_dut_list\":\"<A8:29:48:94:40:7C>3>\"}}",
+            wire()
+                .trim_end_matches('\0')
+                .trim_end()
+                .strip_suffix('}')
+                .expect("wire root object")
+        ));
+        let mut c = c.expect("parse");
+        c.vifs.get_mut("wl0.2").unwrap().bss_enabled = Some(true);
+        let wl1 = c.vifs.entry("wl1.2".into()).or_default();
+        wl1.ssid = Some("MeshPar1".into());
+        wl1.auth = Some("pskpsk2".into());
+        wl1.crypto = Some("aes".into());
+        wl1.psk = Some("k".into());
+        wl1.bss_enabled = Some(true);
+        let aps =
+            desired_aps_with_mac(&c, &radios(), Some("A8:29:48:94:40:7C")).expect("combined plan");
+        assert_eq!(aps.len(), 4);
+        assert!(aps
+            .iter()
+            .any(|b| b.master_vif == "apg2" && b.ifname == "t2e"));
+        assert!(aps
+            .iter()
+            .any(|b| b.master_vif == "apg2" && b.ifname == "t5e"));
+        assert!(aps
+            .iter()
+            .any(|b| b.master_vif == "wl0.2" && b.ifname == "t2a"));
+        assert!(aps
+            .iter()
+            .any(|b| b.master_vif == "wl1.2" && b.ifname == "t5a"));
     }
 
     #[test]
