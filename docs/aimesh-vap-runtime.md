@@ -59,12 +59,15 @@ For a parallel VAP with a VLAN, hostapd writes `bridge=br-vlan<ID>`; the RE
 creates `eth1.<ID>` and the bridge, then attaches both the VAP and the tagged
 backhaul. It is an L2 bridge only: the master owns the gateway, DHCP and NAT.
 The `subnet` from the rule is retained for diagnostics, not assigned as another
-RE address. `br-lan` and the stock APs are untouched.
+RE address. `br-lan` and the stock APs are untouched. With `iface=auto`, the
+node prefers `br-lan` over `br-vlan*`, keeping its stable base MAC for JOIN and
+APG DUT matching instead of adopting a Guest bridge's identity.
 
 On startup, the AP loop also scans all existing own VAPs and tears down those
 not in the current config. A restart with a removed Guest no longer leaves its
-old SSID on air. It remains running while the main SSID is still empty, so a
-wired onboarding or a later Guest push does not lose the VAP manager.
+old SSID on air. Later pushed plans also clear slots absent from the newest plan.
+It remains running while the main SSID is still empty, so a wired onboarding or a
+later Guest push does not lose the VAP manager.
 
 A capability-only `RSP_CHK` is not a complete Guest configuration. The JOIN
 capability must advertise all supported VAP slots, not only the current
@@ -77,6 +80,29 @@ A local `simcfg` type-19 push with the master's actual `wl0.2`/`wl1.2` values wa
 verified on the RE: `ath02`/`ath12` came up on channels 2/48, in `br-vlan501` and
 `br-vlan502`, respectively. This verifies RE application, not that the master has
 already sent that Guest push.
+
+## Generic APG profiles
+
+Every `apgN` profile is parsed dynamically; APG1/APG2 are not special cases. An
+`apgN_dut_list` record has the form `<MAC>band-mask`. The node selects the record
+matching its own MAC, with bit 0 for 2.4 GHz and bit 1 for 5 GHz. The security
+string contains `<band-mask>auth>crypto>psk>flags` records, so security is selected
+per band rather than by taking the first record. The native band masks are 1, 2,
+4, 8, 16, 32 and 64; on the RE405BE, the 2.4/5 GHz records therefore use masks 1/2.
+An OWE record for mask 16 does not make the 2.4/5 GHz BSS OWE.
+
+APG and `wlX.Y` profiles allocate slots independently, up to the seven parallel
+slots. A profile removed from a later push clears its slot, so an old SSID does not
+remain on air. APG disabled and hidden flags are honored. `apgN_security` is the
+source of the PSK and cipher when present; the standalone `apgN_psk`/`apgN_wpa_psk`
+fields are the fallback.
+
+A real `simcfg` payload using the master's `apg1`/`apg2` values brought up
+`Elective7329` and `Empower0272` on both RE bands. A second payload disabled APG1
+and applied `wl0.2`/`wl1.2` with `vlan_rulelist`; `Elective7329` then used
+`br-vlan501` on 2.4 GHz and `br-vlan502` on 5 GHz, while `Empower0272` remained
+active. These are local notify-19 tests, not proof that the master has sent a
+normal live configuration push.
 
 ## Settings parity with the master
 

@@ -176,6 +176,14 @@ fn nonempty(value: &str) -> Option<&str> {
 /// an RE whose LLDP peer TLV (7) equals its own LAN address, but the master
 /// advertises LLDP in sub-second bursts only — seed it up front instead of
 /// waiting for a frame that may never come.
+fn choose_bridge(bridges: &[String]) -> Option<String> {
+    bridges
+        .iter()
+        .find(|name| name.as_str() == "br-lan")
+        .or_else(|| bridges.first())
+        .cloned()
+}
+
 fn master_mac(ip: &str) -> Option<[u8; 6]> {
     let txt = std::fs::read_to_string("/proc/net/arp").ok()?;
     for line in txt.lines().skip(1) {
@@ -198,6 +206,7 @@ fn master_mac(ip: &str) -> Option<[u8; 6]> {
 }
 
 fn detect_iface() -> Option<String> {
+    let mut bridges = Vec::new();
     let mut fallback = None;
     for e in std::fs::read_dir("/sys/class/net").ok()? {
         let name = e.ok()?.file_name().to_string_lossy().to_string();
@@ -206,7 +215,7 @@ fn detect_iface() -> Option<String> {
         }
         let base = format!("/sys/class/net/{}", name);
         if std::path::Path::new(&format!("{}/bridge", base)).exists() {
-            return Some(name);
+            bridges.push(name.clone());
         }
         if fallback.is_none()
             && std::fs::read_to_string(format!("{}/operstate", base))
@@ -216,7 +225,7 @@ fn detect_iface() -> Option<String> {
             fallback = Some(name);
         }
     }
-    fallback
+    choose_bridge(&bridges).or(fallback)
 }
 
 /// Health poll interval for the front-haul VAPs, in ms (`AIMESH_AP_WATCH_MS`).
@@ -483,21 +492,24 @@ fn parallel_auth(m: &push::AuthMode) -> wifi::Auth {
         push::AuthMode::Open => wifi::Auth::Open,
         push::AuthMode::Wpa2PskSae => wifi::Auth::Psk2Sae,
         push::AuthMode::Wpa2Sae => wifi::Auth::Sae,
+        push::AuthMode::Owe => wifi::Auth::Owe,
         _ => wifi::Auth::Psk2,
     }
 }
 
 /// Fold the newest push plan's parallel BSSes into the config, one entry per
-/// slot. Returns whether anything moved. Slots the plan does not cover keep what
-/// the config file said; a config list past the cap keeps its tail ignored (the
-/// plan itself cannot make more entries than there are slots).
-/// plan itself cannot make more entries than there are slots).
+/// slot. Returns whether anything moved. Slots absent from the newest plan are
+/// cleared, so a disabled or removed Guest does not stay on air. A config list
+/// past the cap keeps its tail ignored (the plan cannot make more entries than
+/// there are slots).
 fn apply_parallel(cfg: &mut wifi::ApCfg, plan: &[push::DesiredBss]) -> bool {
     let mut changed = false;
+    let mut present = std::collections::BTreeSet::new();
     for bss in plan.iter().filter(|b| b.enabled && !b.ssid.is_empty()) {
         let Some(slot) = wifi::slot_of(&bss.ifname) else {
             continue;
         };
+        present.insert(slot);
         while cfg.parallel_aps.len() <= slot {
             cfg.parallel_aps.push(wifi::ParallelAp {
                 ssid: String::new(),
@@ -528,6 +540,21 @@ fn apply_parallel(cfg: &mut wifi::ApCfg, plan: &[push::DesiredBss]) -> bool {
                 want.vlan5g
             );
             cfg.parallel_aps[slot] = want;
+            changed = true;
+        }
+    }
+    for (slot, entry) in cfg.parallel_aps.iter_mut().enumerate() {
+        if present.contains(&slot) {
+            continue;
+        }
+        let mut want = entry.clone();
+        want.ssid.clear();
+        want.psk.clear();
+        want.auth = None;
+        want.vlan2g = None;
+        want.vlan5g = None;
+        if *entry != want {
+            *entry = want;
             changed = true;
         }
     }
@@ -758,7 +785,7 @@ fn main() {
         keys.clone(),
         obstatus.clone(),
     );
-    node::run_tcp_notify(cfg.clone(), keys.clone());
+    node::run_tcp_notify(cfg.clone(), lldp.mac, keys.clone());
     node::run_udp(cfg.clone(), lldp.clone(), keys.clone());
     node::run_hostapd_events(cfg.clone(), keys.clone(), rrm_ifaces.clone());
     // Client reports read the node's own BSSes, not the stock TP-Link ones.
@@ -899,7 +926,7 @@ mod tests {
         // the same plan again changes nothing
         assert!(!apply_parallel(&mut cfg, &[bss("ath05", "MeshPar2")]));
         // an unknown name, a disabled and an unnamed BSS are skipped
-        assert!(!apply_parallel(
+        assert!(apply_parallel(
             &mut cfg,
             &[
                 bss("ath0f", "Other"),
@@ -910,6 +937,13 @@ mod tests {
                 bss("ath07", ""),
             ]
         ));
+        assert_eq!(cfg.parallel_aps[1].ssid, "");
+        assert!(apply_parallel(&mut cfg, &[bss("ath07", "MeshPar1")]));
+        assert!(apply_parallel(&mut cfg, &[bss("ath05", "MeshPar2")]));
+        assert_eq!(cfg.parallel_aps[0].ssid, "");
+        assert_eq!(cfg.parallel_aps[0].psk, "");
+        assert_eq!(cfg.parallel_aps[0].auth, None);
+        assert_eq!(cfg.parallel_aps[1].ssid, "MeshPar2");
     }
 
     #[test]

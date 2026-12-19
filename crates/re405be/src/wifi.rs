@@ -234,6 +234,7 @@ pub enum Auth {
     Psk2,
     Psk2Sae,
     Sae,
+    Owe,
 }
 
 impl Auth {
@@ -241,6 +242,7 @@ impl Auth {
         match s.trim() {
             "open" | "" | "none" => Auth::Open,
             "sae" | "sae2" => Auth::Sae,
+            "owe" => Auth::Owe,
             "psk2" | "psk" => Auth::Psk2,
             _ => Auth::Psk2Sae,
         }
@@ -254,6 +256,7 @@ impl Auth {
             // WPA3 clients share the BSS, PMF optional.
             Auth::Psk2Sae => Some("WPA-PSK SAE"),
             Auth::Sae => Some("SAE"),
+            Auth::Owe => Some("OWE"),
         }
     }
 
@@ -261,6 +264,7 @@ impl Auth {
         match self {
             Auth::Psk2Sae => Some("ieee80211w=1\nsae_pwe=2\n"),
             Auth::Sae => Some("ieee80211w=2\nsae_pwe=2\n"),
+            Auth::Owe => Some("ieee80211w=2\n"),
             _ => None,
         }
     }

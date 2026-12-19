@@ -4373,11 +4373,11 @@ pub fn latest_desired() -> Vec<push_api::DesiredBss> {
 /// Turn a merged push into the BSS list and keep it. Logs the outcome, never
 /// the PSKs (a length each); the master's `action_script` is only reported —
 /// running it has to happen where the wireless state actually lives.
-fn plan_from_push(cfg: &push_api::PushCfg) {
+fn plan_from_push(cfg: &push_api::PushCfg, my_mac: &[u8; 6]) {
     if let Some(s) = cfg.action_script.as_deref() {
         info!("push: master action script {:?} (not executed)", s);
     }
-    match push_api::desired_aps(cfg, &radio_map()) {
+    match push_api::desired_aps_with_mac(cfg, &radio_map(), Some(&mac_string(my_mac))) {
         Ok(list) => {
             let ssids: Vec<&str> = list.iter().map(|b| b.ssid.as_str()).collect();
             let mld = list.iter().filter(|b| b.mld.is_some()).count();
@@ -4412,7 +4412,7 @@ fn plan_from_push(cfg: &push_api::PushCfg) {
 /// listens on the peer's own :7788, which is exactly what a JOIN that succeeds
 /// server-side still looks like a NAK to us. Real REs keep a TCP listener there,
 /// so accept inbound connections and log what lands.
-pub fn run_tcp_notify(cfg: Config, keys: Arc<Mutex<Keys>>) {
+pub fn run_tcp_notify(cfg: Config, my_mac: [u8; 6], keys: Arc<Mutex<Keys>>) {
     std::thread::spawn(move || {
         let l = match std::net::TcpListener::bind("0.0.0.0:7788") {
             Ok(l) => l,
@@ -4466,7 +4466,7 @@ pub fn run_tcp_notify(cfg: Config, keys: Arc<Mutex<Keys>>) {
                                                 k.push_cfg = push_api::merge(&k.push_cfg, &p);
                                                 k.push_cfg.clone()
                                             };
-                                            plan_from_push(&merged);
+                                            plan_from_push(&merged, &my_mac);
                                         }
                                         Ok(_) => {
                                             warn!("push {}: nothing understood in body", f.typ)

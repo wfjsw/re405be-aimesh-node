@@ -99,6 +99,8 @@ pub enum AuthMode {
     Wpa2PskSae,
     /// `sae` — WPA3 only.
     Wpa2Sae,
+    /// `owe` — Opportunistic Wireless Encryption.
+    Owe,
     /// Anything this build has no mapping for; keeps the raw string.
     Unknown(String),
 }
@@ -115,6 +117,7 @@ impl AuthMode {
             "psk" | "psk2" => AuthMode::Wpa2Psk,
             "psk2sae" | "sae2psk" => AuthMode::Wpa2PskSae,
             "sae" | "sae2" => AuthMode::Wpa2Sae,
+            "owe" => AuthMode::Owe,
             other => AuthMode::Unknown(other.to_string()),
         }
     }
@@ -248,6 +251,30 @@ impl BssParams {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApgParams {
+    pub ssid: Option<String>,
+    pub security: Option<String>,
+    pub disabled: Option<bool>,
+    pub hide_ssid: Option<bool>,
+    pub dut_list: Option<String>,
+    pub psk: Option<String>,
+}
+
+impl ApgParams {
+    fn field(&mut self, field: &str, value: &Value) {
+        match field {
+            "ssid" => self.ssid = as_str(value),
+            "security" => self.security = as_str(value),
+            "disabled" => self.disabled = as_bool(value),
+            "hide_ssid" => self.hide_ssid = as_bool(value),
+            "dut_list" => self.dut_list = as_str(value),
+            "wpa_psk" | "psk" => self.psk = as_str(value),
+            _ => {}
+        }
+    }
+}
+
 /// Everything one push said. All fields optional: a push is a diff.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PushCfg {
@@ -262,6 +289,8 @@ pub struct PushCfg {
     pub vlan_rules: Option<Vec<VlanRule>>,
     /// Per-vif params, keyed `wl<radio>.<vif>`.
     pub vifs: BTreeMap<String, BssParams>,
+    /// APG profiles, keyed by the numeric suffix of `apgN`.
+    pub apgs: BTreeMap<u32, ApgParams>,
     /// Master's post-apply script list, e.g. `;set_mlo_config;restart_wireless`.
     pub action_script: Option<String>,
 }
@@ -275,6 +304,7 @@ impl PushCfg {
             && self.apm_mlo.is_empty()
             && self.vlan_rules.is_none()
             && self.vifs.is_empty()
+            && self.apgs.is_empty()
             && self.action_script.is_none()
     }
 
@@ -558,6 +588,27 @@ pub fn merge(old: &PushCfg, new: &PushCfg) -> PushCfg {
     for (n, u) in &new.apm_mlo {
         out.apm_mlo.insert(*n, *u);
     }
+    for (n, params) in &new.apgs {
+        let slot = out.apgs.entry(*n).or_default();
+        if params.ssid.is_some() {
+            slot.ssid = params.ssid.clone();
+        }
+        if params.security.is_some() {
+            slot.security = params.security.clone();
+        }
+        if params.disabled.is_some() {
+            slot.disabled = params.disabled;
+        }
+        if params.hide_ssid.is_some() {
+            slot.hide_ssid = params.hide_ssid;
+        }
+        if params.dut_list.is_some() {
+            slot.dut_list = params.dut_list.clone();
+        }
+        if params.psk.is_some() {
+            slot.psk = params.psk.clone();
+        }
+    }
     for (vif, params) in &new.vifs {
         let slot = out.vifs.entry(vif.clone()).or_default();
         macro_rules! take {
@@ -624,6 +675,52 @@ fn band_of<'a>(radio: &str, radios: &'a [RadioMap]) -> Option<(Band, &'a RadioMa
         .map(|r| (r.band, r))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ApgSecurity {
+    band_mask: u32,
+    auth: AuthMode,
+    crypto: Crypto,
+    psk: String,
+}
+
+/// `apgN_security` records are `<bandmask>auth>crypto>psk>flags`, back to
+/// back. The mask is a superset of the requested band, just as cfg_server's
+/// `get_apg_value` accepts it. PSKs are free-form text, not hexadecimal.
+fn apg_security(raw: &str, psk: &str) -> Vec<ApgSecurity> {
+    if !raw.contains('<') {
+        return vec![ApgSecurity {
+            band_mask: u32::MAX,
+            auth: AuthMode::parse(raw),
+            crypto: Crypto::parse("aes"),
+            psk: psk.to_string(),
+        }];
+    }
+    raw.split('<')
+        .filter(|record| !record.is_empty())
+        .filter_map(|record| {
+            let mut fields = record.splitn(5, '>');
+            let band_mask = fields.next()?.trim().parse::<u32>().ok()?;
+            let auth = fields.next()?;
+            let crypto = fields.next()?;
+            let psk = fields.next()?;
+            Some(ApgSecurity {
+                band_mask,
+                auth: AuthMode::parse(auth),
+                crypto: Crypto::parse(crypto),
+                psk: psk.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn apg_radio_mask(band: Band) -> u32 {
+    match band {
+        Band::B2g => 1,
+        Band::B5g => 2,
+        Band::B6g => 16,
+    }
+}
+
 /// Find the enabled VLAN rule whose WLAN mask selects this VIF. VIF subunit
 /// numbering starts at 1; bit 0 is therefore `.1`, bit 1 is `.2`, etc.
 fn vlan_for_vif(cfg: &PushCfg, band: Band, idx: u32) -> Option<Network> {
@@ -654,7 +751,11 @@ fn vlan_for_vif(cfg: &PushCfg, band: Band, idx: u32) -> Option<Network> {
 /// else the next free slot, so both radios of one extra SSID end up in the same
 /// slot. Errors on an MLD that cannot be built consistently and on more extra
 /// SSIDs than there are slots.
-pub fn desired_aps(cfg: &PushCfg, radios: &[RadioMap]) -> Result<Vec<DesiredBss>, String> {
+pub fn desired_aps_with_mac(
+    cfg: &PushCfg,
+    radios: &[RadioMap],
+    my_mac: Option<&str>,
+) -> Result<Vec<DesiredBss>, String> {
     let mut out: Vec<DesiredBss> = Vec::new();
     let mlo_on = cfg.mld_enable.unwrap_or(false);
     // Master vif index -> slot, shared by both radios.
@@ -737,6 +838,10 @@ pub fn desired_aps(cfg: &PushCfg, radios: &[RadioMap]) -> Result<Vec<DesiredBss>
     out.sort_by(|a, b| (a.band as u8, &a.master_vif).cmp(&(b.band as u8, &b.master_vif)));
     check_mld(&out)?;
     Ok(out)
+}
+
+pub fn desired_aps(cfg: &PushCfg, radios: &[RadioMap]) -> Result<Vec<DesiredBss>, String> {
+    desired_aps_with_mac(cfg, radios, None)
 }
 
 /// An MLD is only valid when every member states the same security parameters:
@@ -845,6 +950,11 @@ pub fn auth_to_hostapd(
         AuthMode::Wpa2Sae => {
             kv.push(("wpa", "2".into()));
             kv.push(("wpa_key_mgmt", "SAE".into()));
+            kv.push(("rsn_pairwise", rsn.into()));
+        }
+        AuthMode::Owe => {
+            kv.push(("wpa", "2".into()));
+            kv.push(("wpa_key_mgmt", "OWE".into()));
             kv.push(("rsn_pairwise", rsn.into()));
         }
         AuthMode::Open => unreachable!(),
