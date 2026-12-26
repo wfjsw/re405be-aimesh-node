@@ -55,6 +55,31 @@ single Guest can have different per-band networks; for example `wl0.2` uses VLAN
 501 and `wl1.2` uses VLAN 502. `vlan_enable=0` is a legacy default key and is not
 used as a blanket disable.
 
+**A VLAN mask alone does not decide placement of a `wlX.Y` VIF.** The masks name
+VIF *slots*, so an unrelated SSID on the same `wlX.<n>` would be tagged too. On
+the observed master the VLAN rules (501/502/503) belong to the disabled SDN
+"Guest" profile (`apg2`, Empower0272), while the enabled "Customized" profile
+(`apg1`, Elective7329, `vlan_idx 0`) sits on `wl0.2`/`wl1.2`, the same slot.
+Tagging it sent its clients into `br-vlan501/502`, which the master cannot serve
+(no VLAN interfaces, no DHCP), so their DHCP requests went unanswered.
+
+`network_for_vif` therefore also reads `sdn_rl` (`idx>name>enable>vlan_idx>
+subnet_idx>apg_idx>…`) and `apgN_enable` / `apgN_ssid`, and picks the owner of
+the VIF's SSID:
+
+| SSID's owner | Result |
+|---|---|
+| enabled non-system profile with `vlan_idx == 0` | LAN bridge (`br-lan`) |
+| enabled non-system profile with `vlan_idx != 0` | the VLAN rule whose mask selects the VIF |
+| no enabled profile / `apgN_enable=0` | LAN bridge |
+| push has no `sdn_rl` or no `apgN_ssid` | legacy: mask lookup only |
+
+`DEFAULT`, `MAINBH` and `MAINFH` never own an `apgN` SSID: their sixth field is
+not an APG index (MAINBH carries 1, MAINFH 2, colliding with `apg1`/`apg2`).
+BSSs built from `apgN` records themselves are always on the LAN bridge and are
+skipped when `apgN_enable=0` (the master keeps `apgN_disabled=0` for an
+off profile).
+
 For a parallel VAP with a VLAN, hostapd writes `bridge=br-vlan<ID>`; the RE
 creates `eth1.<ID>` and the bridge, then attaches both the VAP and the tagged
 backhaul. It is an L2 bridge only: the master owns the gateway, DHCP and NAT.
@@ -93,7 +118,9 @@ An OWE record for mask 16 does not make the 2.4/5 GHz BSS OWE.
 
 APG and `wlX.Y` profiles allocate slots independently, up to the seven parallel
 slots. A profile removed from a later push clears its slot, so an old SSID does not
-remain on air. APG disabled and hidden flags are honored. `apgN_security` is the
+remain on air. APG `apgN_enable=0` (how the master reports a switched-off profile,
+including its `apgN_disabled=0`), `apgN_disabled=1` and hidden flags are honored.
+A push that never mentions `apgN_enable` leaves the profile on. `apgN_security` is the
 source of the PSK and cipher when present; the standalone `apgN_psk`/`apgN_wpa_psk`
 fields are the fallback.
 

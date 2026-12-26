@@ -208,6 +208,27 @@ pub struct VlanRule {
     pub kind: u32,
 }
 
+/// One `sdn_rl` record: `idx>name>enable>vlan_idx>subnet_idx>apg_idx>…`.
+/// `vlan_idx` 0 means the profile is not on a VLAN.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdnProfile {
+    pub idx: u32,
+    pub name: String,
+    pub enabled: bool,
+    pub vlan_idx: u32,
+    pub apg_idx: u32,
+}
+
+impl SdnProfile {
+    /// DEFAULT / MAINBH / MAINFH are the master's built-in profiles. Their
+    /// sixth field is not an APG index: on the real master MAINBH carries 1 and
+    /// MAINFH 2, colliding with `apg1` / `apg2` of the user profiles
+    /// ("Customized" / "Guest"). They never own an `apgN` SSID.
+    fn is_system(&self) -> bool {
+        matches!(self.name.as_str(), "DEFAULT" | "MAINBH" | "MAINFH")
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BssParams {
     pub ssid: Option<String>,
@@ -255,6 +276,8 @@ impl BssParams {
 pub struct ApgParams {
     pub ssid: Option<String>,
     pub security: Option<String>,
+    /// `apgN_enable`; only used to decide VLAN ownership (see `network_for_vif`).
+    pub enable: Option<bool>,
     pub disabled: Option<bool>,
     pub hide_ssid: Option<bool>,
     pub dut_list: Option<String>,
@@ -266,6 +289,7 @@ impl ApgParams {
         match field {
             "ssid" => self.ssid = as_str(value),
             "security" => self.security = as_str(value),
+            "enable" => self.enable = as_bool(value),
             "disabled" => self.disabled = as_bool(value),
             "hide_ssid" => self.hide_ssid = as_bool(value),
             "dut_list" => self.dut_list = as_str(value),
@@ -287,6 +311,8 @@ pub struct PushCfg {
     pub apm_mlo: BTreeMap<u32, u32>,
     /// `vlan_rulelist`, `None` when this push did not contain it.
     pub vlan_rules: Option<Vec<VlanRule>>,
+    /// `sdn_rl`, `None` when this push did not contain it.
+    pub sdn_profiles: Option<Vec<SdnProfile>>,
     /// Per-vif params, keyed `wl<radio>.<vif>`.
     pub vifs: BTreeMap<String, BssParams>,
     /// APG profiles, keyed by the numeric suffix of `apgN`.
@@ -303,6 +329,7 @@ impl PushCfg {
             && self.mld_ifnames.is_empty()
             && self.apm_mlo.is_empty()
             && self.vlan_rules.is_none()
+            && self.sdn_profiles.is_none()
             && self.vifs.is_empty()
             && self.apgs.is_empty()
             && self.action_script.is_none()
@@ -437,6 +464,27 @@ fn parse_vlan_rulelist(text: &str) -> Vec<VlanRule> {
         .collect()
 }
 
+/// Parse `sdn_rl`: `<idx>name>enable>vlan_idx>subnet_idx>apg_idx>…`. Records
+/// with fewer than six fields or non-numeric indices are ignored, like
+/// [`parse_vlan_rulelist`].
+fn parse_sdn_rl(text: &str) -> Vec<SdnProfile> {
+    text.split('<')
+        .filter_map(|record| {
+            let f: Vec<&str> = record.split('>').collect();
+            if f.len() < 6 {
+                return None;
+            }
+            Some(SdnProfile {
+                idx: f[0].trim().parse().ok()?,
+                name: f[1].to_string(),
+                enabled: f[2].trim() == "1",
+                vlan_idx: f[3].trim().parse().ok()?,
+                apg_idx: f[5].trim().parse().ok()?,
+            })
+        })
+        .collect()
+}
+
 fn is_vif(k: &str) -> bool {
     let Some(rest) = k.strip_prefix("wl") else {
         return false;
@@ -456,6 +504,12 @@ fn apply_kv(key: &str, v: &Value, group: &str, cfg: &mut PushCfg) {
         "vlan_rulelist" => {
             if let Some(s) = as_str(v) {
                 cfg.vlan_rules = Some(parse_vlan_rulelist(&s));
+            }
+            return;
+        }
+        "sdn_rl" => {
+            if let Some(s) = as_str(v) {
+                cfg.sdn_profiles = Some(parse_sdn_rl(&s));
             }
             return;
         }
@@ -603,6 +657,9 @@ pub fn merge(old: &PushCfg, new: &PushCfg) -> PushCfg {
         if params.security.is_some() {
             slot.security = params.security.clone();
         }
+        if params.enable.is_some() {
+            slot.enable = params.enable;
+        }
         if params.disabled.is_some() {
             slot.disabled = params.disabled;
         }
@@ -637,6 +694,9 @@ pub fn merge(old: &PushCfg, new: &PushCfg) -> PushCfg {
     }
     if new.vlan_rules.is_some() {
         out.vlan_rules = new.vlan_rules.clone();
+    }
+    if new.sdn_profiles.is_some() {
+        out.sdn_profiles = new.sdn_profiles.clone();
     }
     if new.action_script.is_some() {
         out.action_script = new.action_script.clone();
@@ -769,6 +829,43 @@ fn vlan_for_vif(cfg: &PushCfg, band: Band, idx: u32) -> Option<Network> {
     })
 }
 
+/// Where a `wlX.Y` VIF's traffic goes: `None` = the LAN bridge, `Some` = its
+/// own VLAN.
+///
+/// `vlan_rulelist` alone is not enough: its masks name VIF *slots*, and a slot
+/// number is shared by whatever SSID happens to sit on `wlX.<idx>`. The master
+/// only tags a VIF when the SDN profile that owns its SSID has a `vlan_idx`.
+/// So when the push carries SDN data (`sdn_rl` plus `apgN_ssid`), find the
+/// enabled profile whose APG carries this VIF's SSID:
+///   - no such profile         -> LAN bridge (a legacy / non-SDN SSID);
+///   - profile with vlan_idx 0 -> LAN bridge;
+///   - profile with vlan_idx>0 -> the VLAN rule that selects this VIF.
+/// Without SDN data (older masters, partial pushes) fall back to the pure
+/// mask lookup of [`vlan_for_vif`].
+fn network_for_vif(cfg: &PushCfg, band: Band, idx: u32, ssid: &str) -> Option<Network> {
+    let sdn_known = cfg.sdn_profiles.is_some() && cfg.apgs.values().any(|a| a.ssid.is_some());
+    if !sdn_known {
+        return vlan_for_vif(cfg, band, idx);
+    }
+    if ssid.is_empty() {
+        return None;
+    }
+    let profiles = cfg.sdn_profiles.as_deref().unwrap_or(&[]);
+    let owner = cfg
+        .apgs
+        .iter()
+        .filter(|(_, a)| a.enable == Some(true) && a.ssid.as_deref() == Some(ssid))
+        .find_map(|(n, _)| {
+            profiles
+                .iter()
+                .find(|p| p.enabled && p.apg_idx == *n && !p.is_system())
+        });
+    match owner {
+        Some(p) if p.vlan_idx != 0 => vlan_for_vif(cfg, band, idx),
+        _ => None,
+    }
+}
+
 /// Turn a (merged) config into the BSS list to beacon.
 ///
 /// Skips the backhaul/main vif (`wlX.0`, the onboarding SSID) and every BSS the
@@ -790,7 +887,10 @@ pub fn desired_aps_with_mac(
 
     for (n, p) in &cfg.apgs {
         let ssid = p.ssid.clone().unwrap_or_default();
-        if ssid.is_empty() || p.disabled == Some(true) {
+        // The master keeps a switched-off profile's SSID and security in
+        // nvram with `apgN_disabled=0`; `apgN_enable=0` is what turns it off
+        // (e.g. the Guest profile: enable=0, disabled=0).
+        if ssid.is_empty() || p.disabled == Some(true) || p.enable == Some(false) {
             continue;
         }
         let Some(mask) = apg_band_mask(p, my_mac) else {
@@ -900,6 +1000,7 @@ pub fn desired_aps_with_mac(
         };
 
         let mld = if mlo_on { cfg.unit_of(vif) } else { None };
+        let network = network_for_vif(cfg, band, idx, &ssid);
         out.push(DesiredBss {
             ifname: our,
             master_vif: vif.clone(),
@@ -907,7 +1008,7 @@ pub fn desired_aps_with_mac(
             auth,
             crypto,
             pmf,
-            network: vlan_for_vif(cfg, band, idx),
+            network,
             psk,
             band,
             mld,
@@ -1419,6 +1520,157 @@ mod tests {
         assert_eq!(g2.network.as_ref().unwrap().subnet, "192.168.101.1/24");
         assert_eq!(g5.network.as_ref().unwrap().vlan, 502);
         assert_eq!(g5.network.as_ref().unwrap().subnet, "192.168.102.1/24");
+    }
+
+    const VLAN_RULES: &str = concat!(
+        "<1>501>0>0>FFFF>0002>0000>192.168.101.1/24>1>0>1>",
+        "<1>502>0>0>FFFF>0000>0002>192.168.102.1/24>1>0>1>",
+        "<1>503>0>0>FFFF>0000>000000000002>192.168.103.1/24>1>0>1>"
+    );
+
+    /// Master push for one extra `wl0.2`/`wl1.2` SSID, with the SDN tables as
+    /// the real master wrote them: "Customized" (apg1, vlan_idx 0) carries
+    /// Elective7329, "Guest" (apg2, vlan_idx 1) carries Empower0272.
+    fn sdn_push(guest_on: bool, vif_ssid: &str) -> PushCfg {
+        let g = if guest_on { "1" } else { "0" };
+        let json = format!(
+            concat!(
+                "{{\"vlan_rulelist\":\"{vlan}\",",
+                // Verbatim from the master (`nvram get sdn_rl`), except Guest's
+                // enable flag. MAINBH/MAINFH carry 1/2 in field 5, colliding
+                // with the apg1/apg2 of Customized/Guest.
+                "\"sdn_rl\":\"<0>DEFAULT>1>0>0>0>0>0>0>0>0>0>0>0>0>0>0>0>0>WEB>0>0>0",
+                "<1>MAINBH>1>0>0>1>0>0>0>0>0>0>0>0>0>0>0>0>0>WEB>0>0>0",
+                "<2>MAINFH>1>0>0>2>0>0>0>0>0>0>0>0>0>0>0>0>0>WEB>0>0>0",
+                "<3>Customized>1>0>0>1>0>0>0>0>0>0>0>0>0>0>0>0>0>WEB>0>0>0",
+                "<4>Guest>{g}>1>1>2>0>0>0>0>0>0>0>0>0>0>0>0>0>WEB>0>0>0\",",
+                "\"apg1_enable\":\"1\",\"apg1_ssid\":\"Elective7329\",",
+                "\"apg2_enable\":\"{g}\",\"apg2_ssid\":\"Empower0272\",",
+                "\"wl0.2_ssid\":\"{s}\",\"wl0.2_auth_mode_x\":\"psk2\",",
+                "\"wl0.2_crypto\":\"aes\",\"wl0.2_wpa_psk\":\"k\",\"wl0.2_bss_enabled\":\"1\",",
+                "\"wl1.2_ssid\":\"{s}\",\"wl1.2_auth_mode_x\":\"psk2\",",
+                "\"wl1.2_crypto\":\"aes\",\"wl1.2_wpa_psk\":\"k\",\"wl1.2_bss_enabled\":\"1\"}}"
+            ),
+            vlan = VLAN_RULES,
+            g = g,
+            s = vif_ssid
+        );
+        parse_push(&json).expect("parse sdn push")
+    }
+
+    /// Only the BSSs built from `wlX.Y` vifs (not the `apgN` ones).
+    fn vif_aps(c: &PushCfg) -> Vec<DesiredBss> {
+        desired_aps(c, &radios())
+            .expect("plan")
+            .into_iter()
+            .filter(|a| a.master_vif.starts_with("wl"))
+            .collect()
+    }
+
+    #[test]
+    fn sdn_parse_reads_profiles_and_apgs() {
+        let c = sdn_push(false, "Elective7329");
+        let p = c.sdn_profiles.as_ref().expect("sdn_rl parsed");
+        let guest = p.iter().find(|p| p.name == "Guest").unwrap();
+        assert_eq!(
+            (guest.idx, guest.enabled, guest.vlan_idx, guest.apg_idx),
+            (4, false, 1, 2)
+        );
+        let custom = p.iter().find(|p| p.name == "Customized").unwrap();
+        assert_eq!(
+            (custom.idx, custom.enabled, custom.vlan_idx, custom.apg_idx),
+            (3, true, 0, 1)
+        );
+        assert_eq!(c.apgs[&1].ssid.as_deref(), Some("Elective7329"));
+        assert_eq!(c.apgs[&2].enable, Some(false));
+    }
+
+    #[test]
+    fn sdn_owned_by_vlanless_profile_stays_on_lan_bridge() {
+        // Elective7329 sits on slot .2, whose bit the VLAN rules also select
+        // (they belong to the disabled Guest profile). It must stay on br-lan.
+        let aps = vif_aps(&sdn_push(false, "Elective7329"));
+        assert_eq!(aps.len(), 2);
+        assert!(aps.iter().all(|a| a.network.is_none()), "{aps:?}");
+    }
+
+    #[test]
+    fn sdn_guest_profile_gets_its_own_vlan_when_enabled() {
+        let aps = vif_aps(&sdn_push(true, "Empower0272"));
+        let g2 = aps.iter().find(|a| a.band == Band::B2g).unwrap();
+        let g5 = aps.iter().find(|a| a.band == Band::B5g).unwrap();
+        assert_eq!(g2.network.as_ref().unwrap().vlan, 501);
+        assert_eq!(g5.network.as_ref().unwrap().vlan, 502);
+    }
+
+    #[test]
+    fn sdn_disabled_guest_profile_does_not_tag_its_ssid() {
+        let aps = vif_aps(&sdn_push(false, "Empower0272"));
+        assert!(aps.iter().all(|a| a.network.is_none()), "{aps:?}");
+    }
+
+    #[test]
+    fn sdn_unknown_ssid_is_not_tagged() {
+        let aps = vif_aps(&sdn_push(true, "SomethingElse"));
+        assert!(aps.iter().all(|a| a.network.is_none()), "{aps:?}");
+    }
+
+    #[test]
+    fn sdn_needs_both_profile_and_apg_enabled() {
+        let mut c = sdn_push(true, "Empower0272");
+        for p in c.sdn_profiles.as_mut().unwrap() {
+            if p.name == "Guest" {
+                p.enabled = false;
+            }
+        }
+        assert!(vif_aps(&c).iter().all(|a| a.network.is_none()));
+        let mut c = sdn_push(true, "Empower0272");
+        c.apgs.get_mut(&2).unwrap().enable = Some(false);
+        assert!(vif_aps(&c).iter().all(|a| a.network.is_none()));
+    }
+
+    #[test]
+    fn sdn_empty_ssid_never_matches_an_owner() {
+        let mut c = sdn_push(true, "Empower0272");
+        c.apgs.get_mut(&2).unwrap().ssid = Some(String::new());
+        assert!(network_for_vif(&c, Band::B2g, 2, "").is_none());
+    }
+
+    #[test]
+    fn sdn_rl_without_apg_data_falls_back_to_mask_lookup() {
+        let mut c = sdn_push(true, "Empower0272");
+        c.apgs.clear();
+        let aps = vif_aps(&c);
+        let g2 = aps.iter().find(|a| a.band == Band::B2g).unwrap();
+        assert_eq!(g2.network.as_ref().unwrap().vlan, 501);
+    }
+
+    #[test]
+    fn merge_keeps_and_updates_sdn_and_apg_state() {
+        let base = sdn_push(false, "Elective7329");
+        let upd = parse_push("{\"apg2_enable\":\"1\"}").expect("parse");
+        let m = merge(&base, &upd);
+        assert!(m.sdn_profiles.is_some(), "sdn_rl survives a push without it");
+        assert_eq!(m.apgs[&2].enable, Some(true));
+        assert_eq!(m.apgs[&2].ssid.as_deref(), Some("Empower0272"));
+        assert_eq!(m.apgs[&1].ssid.as_deref(), Some("Elective7329"));
+    }
+
+    #[test]
+    fn apg_with_enable_zero_is_not_beaconed() {
+        // The real Guest profile: apg2_enable=0 but apg2_disabled=0.
+        let c = parse_push(concat!(
+            "{\"apg2_ssid\":\"Empower0272\",\"apg2_security\":\"open\",",
+            "\"apg2_enable\":\"0\",\"apg2_disabled\":\"0\",",
+            "\"apg2_dut_list\":\"<A8:29:48:94:40:7C>3>\"}"
+        ))
+        .expect("parse");
+        let aps = desired_aps_with_mac(&c, &radios(), Some("A8:29:48:94:40:7C")).expect("plan");
+        assert!(aps.is_empty(), "{aps:?}");
+        let mut on = c.clone();
+        on.apgs.get_mut(&2).unwrap().enable = Some(true);
+        let aps = desired_aps_with_mac(&on, &radios(), Some("A8:29:48:94:40:7C")).expect("plan");
+        assert_eq!(aps.len(), 2);
     }
 
     #[test]
